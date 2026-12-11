@@ -21,6 +21,10 @@ const CONFIG_FILE: &str = "config.json";
 const SETTINGS_FILE: &str = "setting.json";
 const DEVICE_MID_FILE: &str = "zcode_device_mid";
 const CREDENTIAL_PREFIX: &str = "enc:v1:";
+// ZCode 4.x stores every credential as enc:v2:os:<fingerprint>:<nonce>.<tag>.<ct>
+// with a 32-byte AES-256-GCM key kept in the OS keyring (Credential Manager).
+const OS_CREDENTIAL_PREFIX: &str = "enc:v2:os:";
+const OS_KEYRING_SERVICE: &str = "ZCode Credential Encryption";
 // 与当前官方 ZCode 3.16.3 保持一致；安装路径可读取时优先使用实际版本。
 const DEFAULT_APP_VERSION: &str = "3.16.3";
 const BILLING_BALANCE_URL: &str = "https://zcode.z.ai/api/v1/zcode-plan/billing/balance";
@@ -350,8 +354,123 @@ fn decode_component(value: &str) -> Result<Vec<u8>, String> {
         .map_err(|error| format!("解析 ZCode 凭据密文失败: {}", error))
 }
 
+/// Path digest used as the keyring account name (matches ZCode's own scheme).
+fn os_keyring_account_for_path(path: &Path) -> String {
+    format!("{:x}", Sha256::digest(path.to_string_lossy().as_bytes()))
+}
+
+/// Read the 32-byte AES-256-GCM key ZCode 4.x keeps in the OS keyring.
+fn os_credential_key(path: &Path) -> Result<[u8; 32], String> {
+    let account = os_keyring_account_for_path(path);
+    let entry = keyring::Entry::new(OS_KEYRING_SERVICE, &account)
+        .map_err(|_| "ZCODE_OS_KEYRING_UNAVAILABLE".to_string())?;
+    let secret = match entry.get_password() {
+        Ok(value) => value,
+        Err(keyring::Error::NoEntry) => return Err("ZCODE_OS_KEY_NOT_FOUND".to_string()),
+        Err(_) => return Err("ZCODE_OS_KEYRING_UNAVAILABLE".to_string()),
+    };
+    let decoded = URL_SAFE_NO_PAD
+        .decode(secret.trim())
+        .map_err(|_| "ZCODE_OS_KEY_INVALID".to_string())?;
+    if decoded.len() != 32 {
+        return Err("ZCODE_OS_KEY_INVALID".to_string());
+    }
+    let mut key = [0u8; 32];
+    key.copy_from_slice(&decoded);
+    Ok(key)
+}
+
+fn os_key_fingerprint(key: &[u8; 32]) -> String {
+    format!("{:x}", Sha256::digest(key))[..24].to_string()
+}
+
+/// Decrypt an `enc:v2:os:` value. `<prefix>` layout is
+/// `<24-hex key fingerprint>:<nonce>.<tag>.<ciphertext>` (base64url, no pad).
+fn decrypt_os_credential(value: &str, key: &[u8; 32]) -> Result<String, String> {
+    let body = &value[OS_CREDENTIAL_PREFIX.len()..];
+    let (fingerprint, payload) = body
+        .split_once(':')
+        .ok_or_else(|| "ZCode 4.x 凭据密文缺少密钥指纹".to_string())?;
+    if fingerprint != os_key_fingerprint(key) {
+        return Err("ZCode 4.x 凭据密钥与当前 Keyring 不匹配".to_string());
+    }
+    let parts: Vec<&str> = payload.split('.').collect();
+    if parts.len() != 3 {
+        return Err("ZCode 4.x 凭据密文格式无效".to_string());
+    }
+    let nonce = decode_component(parts[0])?;
+    let tag = decode_component(parts[1])?;
+    let mut encrypted = decode_component(parts[2])?;
+    if nonce.len() != 12 || tag.len() != 16 {
+        return Err("ZCode 4.x 凭据密文参数无效".to_string());
+    }
+    encrypted.extend_from_slice(&tag);
+    let cipher =
+        Aes256Gcm::new_from_slice(key).map_err(|_| "初始化 ZCode 凭据解密器失败".to_string())?;
+    let plain = cipher
+        .decrypt(Nonce::from_slice(&nonce), encrypted.as_ref())
+        .map_err(|_| "ZCode 4.x 凭据解密失败".to_string())?;
+    String::from_utf8(plain).map_err(|error| format!("ZCode 凭据不是有效 UTF-8: {}", error))
+}
+
+fn encrypt_os_credential(value: &str, key: &[u8; 32]) -> Result<String, String> {
+    let cipher = Aes256Gcm::new_from_slice(key)
+        .map_err(|_| "初始化 ZCode 凭据加密器失败".to_string())?;
+    let mut nonce = [0u8; 12];
+    rand::thread_rng().fill_bytes(&mut nonce);
+    let mut encrypted = cipher
+        .encrypt(Nonce::from_slice(&nonce), value.as_bytes())
+        .map_err(|_| "加密 ZCode 凭据失败".to_string())?;
+    if encrypted.len() < 16 {
+        return Err("ZCode 凭据加密结果无效".to_string());
+    }
+    let tag = encrypted.split_off(encrypted.len() - 16);
+    Ok(format!(
+        "{}{}:{}.{}.{}",
+        OS_CREDENTIAL_PREFIX,
+        os_key_fingerprint(key),
+        URL_SAFE_NO_PAD.encode(nonce),
+        URL_SAFE_NO_PAD.encode(tag),
+        URL_SAFE_NO_PAD.encode(encrypted)
+    ))
+}
+
 pub fn decrypt_credential(value: &str, home_dir: &Path) -> Result<String, String> {
+    if value.starts_with(OS_CREDENTIAL_PREFIX) {
+        let path = default_credentials_path()?;
+        let key = os_credential_key(&path)?;
+        return decrypt_os_credential(value, &key);
+    }
     decrypt_credential_with_key(value, &credential_key(home_dir))
+}
+
+/// Decrypt a value read from a specific credentials file. ZCode 4.x keyring
+/// entries are keyed by that exact file path, so the path must be threaded in.
+fn decrypt_credential_at_path(
+    value: &str,
+    home_dir: &Path,
+    credentials_path: &Path,
+) -> Result<String, String> {
+    if value.starts_with(OS_CREDENTIAL_PREFIX) {
+        let key = os_credential_key(credentials_path)?;
+        return decrypt_os_credential(value, &key);
+    }
+    decrypt_credential_with_key(value, &credential_key(home_dir))
+}
+
+/// Encrypt using whichever scheme the caller selects: `enc:v2:os:` for ZCode 4.x
+/// (the whole file is OS-keyring based), `enc:v1:` otherwise.
+fn encrypt_credential_for_path(
+    value: &str,
+    home_dir: &Path,
+    credentials_path: &Path,
+    use_os: bool,
+) -> Result<String, String> {
+    if use_os {
+        let key = os_credential_key(credentials_path)?;
+        return encrypt_os_credential(value, &key);
+    }
+    encrypt_credential(value, home_dir)
 }
 
 fn decrypt_credential_with_key(value: &str, key: &[u8; 32]) -> Result<String, String> {
@@ -474,11 +593,12 @@ fn decrypted_value(
     values: &Map<String, Value>,
     name: &str,
     home: &Path,
+    credentials_path: &Path,
 ) -> Result<Option<String>, String> {
     values
         .get(name)
         .and_then(Value::as_str)
-        .map(|value| decrypt_credential(value, home))
+        .map(|value| decrypt_credential_at_path(value, home, credentials_path))
         .transpose()
 }
 
@@ -498,16 +618,16 @@ fn account_from_credentials_path_with_home(
     home: &Path,
 ) -> Result<ZcodeAccount, String> {
     let values = read_json_map(path)?;
-    let provider = decrypted_value(&values, ACTIVE_PROVIDER_KEY, home)?
+    let provider = decrypted_value(&values, ACTIVE_PROVIDER_KEY, home, path)?
         .ok_or_else(|| "ZCode 本地凭据缺少 active provider".to_string())?;
     let provider = normalize_provider(&provider)?;
-    let access_token = decrypted_value(&values, &format!("oauth:{}:access_token", provider), home)?
+    let access_token = decrypted_value(&values, &format!("oauth:{}:access_token", provider), home, path)?
         .ok_or_else(|| "ZCode 本地凭据缺少 access token".to_string())?;
     let refresh_token =
-        decrypted_value(&values, &format!("oauth:{}:refresh_token", provider), home)?;
-    let zcode_jwt_token = decrypted_value(&values, ZCODE_JWT_KEY, home)?
+        decrypted_value(&values, &format!("oauth:{}:refresh_token", provider), home, path)?;
+    let zcode_jwt_token = decrypted_value(&values, ZCODE_JWT_KEY, home, path)?
         .ok_or_else(|| "ZCode 本地凭据缺少 zcode JWT".to_string())?;
-    let user_info_text = decrypted_value(&values, &format!("oauth:{}:user_info", provider), home)?;
+    let user_info_text = decrypted_value(&values, &format!("oauth:{}:user_info", provider), home, path)?;
     let user_info = user_info_text
         .as_deref()
         .and_then(|value| serde_json::from_str::<Value>(value).ok())
@@ -873,6 +993,13 @@ fn write_account_to_credentials_path_with_home(
         );
     }
     let mut values = read_json_map(path)?;
+    // ZCode 4.x encrypts the whole file with an OS-keyring key; keep the file's
+    // existing scheme so the client can still read what we write.
+    let use_os_scheme = values.values().any(|value| {
+        value
+            .as_str()
+            .is_some_and(|value| value.starts_with(OS_CREDENTIAL_PREFIX))
+    });
     for provider in ["zai", "bigmodel"] {
         for suffix in ["access_token", "refresh_token", "user_info"] {
             values.remove(&format!("oauth:{}:{}", provider, suffix));
@@ -880,7 +1007,10 @@ fn write_account_to_credentials_path_with_home(
     }
     let provider = normalize_provider(&account.provider)?;
     let mut put = |key: String, value: &str| -> Result<(), String> {
-        values.insert(key, Value::String(encrypt_credential(value, home)?));
+        values.insert(
+            key,
+            Value::String(encrypt_credential_for_path(value, home, path, use_os_scheme)?),
+        );
         Ok(())
     };
     put(ACTIVE_PROVIDER_KEY.to_string(), &provider)?;
