@@ -7,6 +7,12 @@ All notable changes to Cockpit Tools will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ---
+## [1.3.86] - 2026-12-11
+
+### Fixed
+
+- **ZCode 4.x account switching**: ZCode 4.2 encrypts every credential file entry as `enc:v2:os` with a key held in the OS keyring; the switcher only understood the older `enc:v1` scheme, so switched credentials could not be read by the client. Read the key from the system keyring, support the v2 layout for both read and write, and pick the scheme from the file's existing contents so ZCode 3.x and 4.x both keep working.
+
 ## [1.3.85] - 2026-11-15
 
 ### Changed
