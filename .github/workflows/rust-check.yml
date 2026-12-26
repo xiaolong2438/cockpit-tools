@@ -84,12 +84,23 @@ jobs:
           mkdir -p dist
           test -f dist/index.html || printf '<!doctype html>\n' > dist/index.html
 
+      # 后面的命令都带 --locked；锁文件与清单不一致时先打印差异，
+      # 否则只能看到一句 cannot update the lock file。
+      - name: "🔒 Check lockfile is in sync"
+        shell: bash
+        run: |
+          cargo metadata --format-version 1 > /dev/null
+          git diff --stat -- Cargo.lock
+          git diff --exit-code -- Cargo.lock
+
+      # 各步骤互不阻断（取消除外），一次运行就能看全所有问题。
       - name: "🧪 Test WorkBuddy account handling"
+        if: ${{ !cancelled() }}
         run: cargo test --locked --package cockpit-tools --lib workbuddy
 
       # 与 build-matrix 的 Rust 测试保持一致。
       - name: "🧪 Test account configuration preservation"
-        if: runner.os == 'Linux'
+        if: ${{ !cancelled() && runner.os == 'Linux' }}
         working-directory: src-tauri
         run: |
           cargo test instance_configuration_save --lib
@@ -97,10 +108,9 @@ jobs:
           cargo test claude_desktop_gateway --lib --locked
 
       - name: "🧪 Test core Rust library"
-        if: runner.os == 'Linux'
+        if: ${{ !cancelled() && runner.os == 'Linux' }}
         run: cargo test --package cockpit-core -- --test-threads=1
 
-      # 测试失败时也继续编译应用，一次运行就能看全所有编译问题。
       - name: "🧱 Compile and link application"
         if: ${{ !cancelled() }}
         run: cargo build --locked --profile ci -p cockpit-tools --bin cockpit-tools --target ${{ matrix.target }}
