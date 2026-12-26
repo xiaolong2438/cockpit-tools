@@ -663,7 +663,7 @@ fn revoked_switch_message(account: &WorkbuddyAccount) -> String {
     )
 }
 
-/// `force_rotate` 用于切换前已确认 token 被拒绝的场景：直接轮换，不再先用旧值探测。
+/// `force_rotate` 用于切换前已确认 token 被拒绝的场景：不受失效退避窗口限制，立即重试。
 async fn refresh_account_token_once(
     account_id: &str,
     force_rotate: bool,
@@ -1191,9 +1191,9 @@ fn adopt_client_session(account: &mut WorkbuddyAccount, session: &Value) -> bool
     if let Some(expires_at) = expires_at {
         account.expires_at = Some(expires_at);
     }
-    if let Some(auth) = session.get("auth") {
-        account.auth_raw = Some(auth.clone());
-    }
+    // 与「本机导入」一致：auth_raw 保存整份登录文件（保留 accounts / allAccounts），
+    // profile_raw 保存 account 子对象。
+    account.auth_raw = Some(session.clone());
     if let Some(profile) = session.get("account") {
         account.profile_raw = Some(profile.clone());
     }
@@ -2514,6 +2514,9 @@ mod client_auth_session_tests {
         assert_eq!(written["auth"]["domain"], "www.workbuddy.cn");
         assert_eq!(written["account"]["uid"], "uid-current");
         assert_eq!(written["account"]["nickname"], "客户端昵称");
+        // 登录文件的根结构原样保留，auth 字段不会散落到根级。
+        assert!(written.get("accessToken").is_none());
+        assert_eq!(written["accounts"].as_array().unwrap().len(), 1);
     }
 
     #[test]
