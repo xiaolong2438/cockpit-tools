@@ -31,6 +31,11 @@ const OS_KEYRING_SERVICE: &str = "ZCode Credential Encryption";
 const DEFAULT_APP_VERSION: &str = "3.16.3";
 const BILLING_BALANCE_URL: &str = "https://zcode.z.ai/api/v1/zcode-plan/billing/balance";
 const ACTIVE_PROVIDER_KEY: &str = "oauth:active_provider";
+// ZCode 4.x writes a fresh UUID here on every session commit and uses it as the
+// compare-and-swap token for its own credential updates.
+const SESSION_REVISION_KEY: &str = "oauth:session_revision";
+// A BigModel link belongs to the login that established it; ZCode clears it with the session.
+const LINKED_BIGMODEL_KEY: &str = "oauth:linked_bigmodel";
 const ZCODE_JWT_KEY: &str = "zcodejwttoken";
 const ZAI_API_KEY_PROVIDER_ID: &str = "builtin:zai";
 const BIGMODEL_API_KEY_PROVIDER_ID: &str = "builtin:bigmodel";
@@ -1016,6 +1021,11 @@ fn write_account_to_credentials_path_with_home(
             values.remove(&format!("oauth:{}:{}", provider, suffix));
         }
     }
+    values.remove(LINKED_BIGMODEL_KEY);
+    // Mirror the official commitSession: the switched-in session gets a new revision,
+    // so an update ZCode still has in flight from the previous session fails its
+    // compare-and-swap instead of writing the old account back over the new one.
+    let rotate_session_revision = values.contains_key(SESSION_REVISION_KEY);
     let provider = normalize_provider(&account.provider)?;
     let mut put = |key: String, value: &str| -> Result<(), String> {
         values.insert(
@@ -1038,6 +1048,9 @@ fn write_account_to_credentials_path_with_home(
             .map_err(|error| format!("序列化 ZCode 用户信息失败: {}", error))?,
     )?;
     put(ZCODE_JWT_KEY.to_string(), &account.zcode_jwt_token)?;
+    if rotate_session_revision {
+        put(SESSION_REVISION_KEY.to_string(), &uuid::Uuid::new_v4().to_string())?;
+    }
     let parent = path
         .parent()
         .ok_or_else(|| "ZCode 凭据目录无效".to_string())?;
@@ -1049,8 +1062,11 @@ fn write_account_to_credentials_path_with_home(
 }
 
 pub fn inject_to_default(account_id: &str) -> Result<ZcodeAccount, String> {
-    let mut value = load_account(account_id).ok_or_else(|| "ZCode 账号不存在".to_string())?;
     let home = dirs::home_dir().ok_or_else(|| "无法获取用户主目录".to_string())?;
+    // The session ZCode is about to lose is the freshest copy of that account's
+    // tokens; sync it into the stored account before the file is overwritten.
+    capture_default_session_for_home(&home);
+    let mut value = load_account(account_id).ok_or_else(|| "ZCode 账号不存在".to_string())?;
     write_default_account_for_home(&value, &home)?;
     value.last_used = now_ts();
     let value = upsert_account(value)?;
@@ -1058,6 +1074,38 @@ pub fn inject_to_default(account_id: &str) -> Result<ZcodeAccount, String> {
     index.current_account_id = Some(value.id.clone());
     save_index(&index)?;
     Ok(value)
+}
+
+/// ZCode replaces session material whenever it re-authenticates an account, so the
+/// snapshot Cockpit keeps can be older than what the official client last wrote.
+/// Best effort: a file that cannot be read is left alone.
+fn capture_default_session_for_home(home: &Path) {
+    let path = resolve_default_v2_dir_for_home(home).join(CREDENTIALS_FILE);
+    if !path.exists() {
+        return;
+    }
+    let Ok(current) = account_from_credentials_path_with_home(&path, home) else {
+        return;
+    };
+    let mut stored = match load_account(&current.id) {
+        Some(stored) if stored.auth_mode == ZcodeAuthMode::Oauth => stored,
+        _ => return,
+    };
+    if stored.access_token == current.access_token
+        && stored.refresh_token == current.refresh_token
+        && stored.zcode_jwt_token == current.zcode_jwt_token
+    {
+        return;
+    }
+    stored.access_token = current.access_token;
+    stored.refresh_token = current.refresh_token;
+    stored.zcode_jwt_token = current.zcode_jwt_token;
+    if current.user_info_raw.is_some() {
+        stored.user_info_raw = current.user_info_raw;
+    }
+    if let Err(error) = save_account_file(&stored) {
+        crate::modules::logger::log_warn(&format!("同步 ZCode 当前登录会话失败: {}", error));
+    }
 }
 
 fn write_default_account_for_home(account: &ZcodeAccount, home: &Path) -> Result<(), String> {
@@ -1669,6 +1717,54 @@ mod tests {
         assert_eq!(restored.access_token, account.access_token);
         assert_eq!(restored.refresh_token, account.refresh_token);
         assert_eq!(restored.zcode_jwt_token, account.zcode_jwt_token);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn switch_rotates_session_revision_and_drops_stale_bigmodel_link() {
+        let root = make_temp_dir("zcode-session-revision");
+        let path = credentials_path_for_instance_root(&root);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(
+            &path,
+            r#"{"oauth:session_revision":"old-revision","oauth:linked_bigmodel":"{\"userId\":\"previous\"}"}"#,
+        )
+        .unwrap();
+
+        let credential_home = Path::new("/Users/zcode-revision-test");
+        write_account_to_credentials_path_with_home(&sample_account(), &path, credential_home)
+            .unwrap();
+        let written = read_json_map(&path).unwrap();
+        assert!(!written.contains_key(LINKED_BIGMODEL_KEY));
+        let revision = written
+            .get(SESSION_REVISION_KEY)
+            .and_then(Value::as_str)
+            .map(|value| {
+                decrypt_credential_with_key(value, &credential_key(credential_home)).unwrap()
+            })
+            .expect("session revision is rewritten");
+        // ZCode generates the revision with randomUUID(); keep the same shape so its
+        // stored-session readers see what they expect.
+        assert_ne!(revision, "old-revision");
+        assert!(uuid::Uuid::parse_str(&revision).is_ok());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn switch_leaves_absent_session_revision_absent() {
+        // Clients older than ZCode 4.x never wrote a revision; do not add one for them.
+        let root = make_temp_dir("zcode-session-revision-absent");
+        let path = credentials_path_for_instance_root(&root);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, "{}").unwrap();
+
+        write_account_to_credentials_path_with_home(
+            &sample_account(),
+            &path,
+            Path::new("/Users/zcode-revision-test"),
+        )
+        .unwrap();
+        assert!(!read_json_map(&path).unwrap().contains_key(SESSION_REVISION_KEY));
         fs::remove_dir_all(root).unwrap();
     }
 
