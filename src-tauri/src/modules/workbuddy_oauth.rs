@@ -1,3 +1,5 @@
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use base64::Engine;
 use serde_json::{json, Value};
 use std::sync::{Arc, Mutex};
 
@@ -72,6 +74,72 @@ fn decorate_workbuddy_auth_url(
         query.append_pair("loginSessionId", login_session_id);
     }
     url.to_string()
+}
+
+/// WorkBuddy 桌面端的登录页在官网域名下，完成的是 workbuddy 身份域的会话
+/// （token `iss` 与 `auth.domain` 为 `www.workbuddy.cn`）。网关对 `/auth/state`
+/// 默认返回的 `copilot.tencent.com/login` 走的是 CodeBuddy 身份域，这类 token
+/// 注入桌面端后业务接口会返回 401 并触发登出，因此与官方客户端保持一致。
+fn to_workbuddy_login_url(raw_url: &str) -> String {
+    let Ok(mut url) = url::Url::parse(raw_url) else {
+        return raw_url.to_string();
+    };
+    let _ = url.set_scheme("https");
+    let _ = url.set_host(Some("www.workbuddy.cn"));
+    let _ = url.set_port(None);
+    url.to_string()
+}
+
+/// 提前多久轮换 access token。官方签发的 access token 有效期约 28 天，而每次
+/// 刷新都会轮换 refresh token 并吊销旧值，所以不能跟着配额刷新的节奏轮换。
+const ACCESS_TOKEN_REFRESH_LEAD_SECONDS: i64 = 24 * 60 * 60;
+
+/// 读取 JWT 载荷中的数值声明（不校验签名，只用于判断到期时间）。
+pub(crate) fn jwt_claim(token: &str, claim: &str) -> Option<i64> {
+    let payload_base64 = token.split('.').nth(1)?;
+    let payload_bytes = URL_SAFE_NO_PAD
+        .decode(payload_base64)
+        .or_else(|_| base64::engine::general_purpose::STANDARD.decode(payload_base64))
+        .ok()?;
+    let payload: Value = serde_json::from_slice(&payload_bytes).ok()?;
+    payload.get(claim).and_then(Value::as_i64)
+}
+
+/// access token 是否需要轮换：先看 JWT 自身的过期声明，再看服务端返回的到期
+/// 时间（秒或毫秒）；无法判断时按需要轮换处理。
+pub(crate) fn access_token_needs_refresh(
+    access_token: &str,
+    expires_at: Option<i64>,
+    now: i64,
+) -> bool {
+    if let Some(exp) = jwt_claim(access_token, "exp") {
+        return exp <= now + ACCESS_TOKEN_REFRESH_LEAD_SECONDS;
+    }
+    expires_at
+        .map(|value| {
+            let seconds = if value > 100_000_000_000 {
+                value / 1000
+            } else {
+                value
+            };
+            seconds <= now + ACCESS_TOKEN_REFRESH_LEAD_SECONDS
+        })
+        .unwrap_or(true)
+}
+
+/// 服务端已拒绝该 refresh token：被轮换后旧值复用、会话被登出或重新登录。
+pub(crate) fn is_token_rejected_error(message: &str) -> bool {
+    let message = message.to_ascii_lowercase();
+    message.contains("invalid_grant")
+        || message.contains("revoked")
+        || message.contains("http=401")
+        || message.contains("http 401")
+        || message.contains("unauthor")
+}
+
+/// 请求被鉴权拒绝（仅用于决定是否轮换后重试，网络错误不算）。
+fn is_auth_rejected_error(message: &str) -> bool {
+    is_token_rejected_error(message) || message.contains(" 401")
 }
 
 fn normalize_non_empty(value: Option<&str>) -> Option<String> {
@@ -222,6 +290,12 @@ async fn start_login_with_platform(platform: &str) -> Result<WorkbuddyOAuthStart
         format!("{}/login?state={}", WORKBUDDY_API_ENDPOINT, state)
     } else {
         auth_url.clone()
+    };
+    // 与官方桌面端一致：登录页在官网域名下，签发的是 workbuddy 身份域的会话。
+    let base_verification_uri = if platform == WORKBUDDY_PLATFORM {
+        to_workbuddy_login_url(&base_verification_uri)
+    } else {
+        base_verification_uri
     };
     let verification_uri = decorate_workbuddy_auth_url(
         &base_verification_uri,
@@ -535,10 +609,18 @@ pub async fn refresh_token(
         .await
         .map_err(|e| format!("刷新 token 失败:{}", e))?;
 
-    let body: Value = resp
-        .json()
-        .await
-        .map_err(|e| format!("解析刷新响应失败:{}", e))?;
+    // 非 JSON 的错误响应也要带上状态码，调用方据此识别 401。
+    let status = resp.status();
+    let body: Value = resp.json().await.map_err(|e| {
+        if status.is_success() {
+            format!("解析刷新响应失败:{}", e)
+        } else {
+            format!(
+                "刷新 token 失败 (http={}): 解析刷新响应失败:{}",
+                status, e
+            )
+        }
+    })?;
 
     let code = body.get("code").and_then(|v| v.as_i64()).unwrap_or(-1);
     if code != 0 && code != 200 {
@@ -1027,55 +1109,68 @@ async fn fetch_refreshed_profile(
 async fn refresh_payload_for_account_inner(
     account: &crate::models::workbuddy::WorkbuddyAccount,
     require_user_resource: bool,
+    refresh_access_token: bool,
 ) -> Result<(WorkbuddyOAuthCompletePayload, Option<String>), String> {
     let mut new_access_token = account.access_token.clone();
     let mut new_refresh_token = account.refresh_token.clone();
     let mut new_expires_at = account.expires_at;
     let mut new_domain = account.domain.clone();
+    let mut token_refresh_error: Option<String> = None;
 
-    if let Some(refresh_tk) = account.refresh_token.as_deref() {
-        match refresh_token(&account.access_token, refresh_tk, account.domain.as_deref()).await {
-            Ok(token_data) => {
-                new_access_token = token_data
-                    .get("accessToken")
-                    .or_else(|| token_data.get("access_token"))
-                    .and_then(|v| v.as_str())
-                    .unwrap_or(&account.access_token)
-                    .to_string();
+    // 每次刷新都会轮换 refresh token 并吊销旧值，而官方客户端也在用同一会话轮换，
+    // 所以只在上层判定需要时才调用刷新接口。
+    if refresh_access_token {
+        if let Some(refresh_tk) = account.refresh_token.as_deref() {
+            match refresh_token(
+                &account.access_token,
+                refresh_tk,
+                account.domain.as_deref(),
+            )
+            .await
+            {
+                Ok(token_data) => {
+                    new_access_token = token_data
+                        .get("accessToken")
+                        .or_else(|| token_data.get("access_token"))
+                        .and_then(|v| v.as_str())
+                        .unwrap_or(&account.access_token)
+                        .to_string();
 
-                new_refresh_token = token_data
-                    .get("refreshToken")
-                    .or_else(|| token_data.get("refresh_token"))
-                    .and_then(|v| v.as_str())
-                    .map(|s| s.to_string())
-                    .or_else(|| account.refresh_token.clone());
+                    new_refresh_token = token_data
+                        .get("refreshToken")
+                        .or_else(|| token_data.get("refresh_token"))
+                        .and_then(|v| v.as_str())
+                        .map(|s| s.to_string())
+                        .or_else(|| account.refresh_token.clone());
 
-                new_expires_at = token_expiry_at(&token_data).or(account.expires_at);
+                    new_expires_at = token_expiry_at(&token_data).or(account.expires_at);
 
-                new_domain = token_data
-                    .get("domain")
-                    .and_then(|v| v.as_str())
-                    .map(|s| s.to_string())
-                    .or_else(|| account.domain.clone());
-            }
-            Err(e) => {
-                logger::log_warn(&format!(
-                    "[WorkBuddy] Token 刷新失败，将使用现有 token 查询配额:{}",
-                    e
-                ));
+                    new_domain = token_data
+                        .get("domain")
+                        .and_then(|v| v.as_str())
+                        .map(|s| s.to_string())
+                        .or_else(|| account.domain.clone());
+                }
+                Err(e) => {
+                    logger::log_warn(&format!(
+                        "[WorkBuddy] Token 刷新失败，将使用现有 token 查询配额:{}",
+                        e
+                    ));
+                    token_refresh_error = Some(e);
+                }
             }
         }
     }
 
-    let resolved_account =
+    let (resolved_account, profile_refreshed) =
         match fetch_refreshed_profile(account, &new_access_token, new_domain.as_deref()).await {
-            Ok(updated) => updated,
+            Ok(updated) => (updated, true),
             Err(error) => {
                 logger::log_warn(&format!(
                     "[WorkBuddy] 刷新账号资料失败，保留原身份并继续查询配额:{}",
                     error
                 ));
-                account.clone()
+                (account.clone(), false)
             }
         };
     let resolved_email = resolved_account.email;
@@ -1192,6 +1287,27 @@ async fn refresh_payload_for_account_inner(
     let final_email =
         normalize_non_empty(Some(resolved_email.as_str())).unwrap_or_else(|| account.email.clone());
 
+    // 服务端已拒绝 refresh token 时留下标记，上层据此停止复用并在切换前拦截；
+    // 本轮资料请求成功则说明会话仍可用，清除标记。
+    let session_rejected = token_refresh_error
+        .as_deref()
+        .is_some_and(is_token_rejected_error);
+    let was_rejected = account.status_reason.as_deref()
+        == Some(crate::modules::workbuddy_account::STATUS_REASON_REFRESH_TOKEN_REVOKED);
+    let (status, status_reason) = if session_rejected {
+        (
+            Some(crate::modules::workbuddy_account::ACCOUNT_STATUS_ERROR.to_string()),
+            Some(
+                crate::modules::workbuddy_account::STATUS_REASON_REFRESH_TOKEN_REVOKED
+                    .to_string(),
+            ),
+        )
+    } else if profile_refreshed && was_rejected {
+        (Some("normal".to_string()), None)
+    } else {
+        (account.status.clone(), account.status_reason.clone())
+    };
+
     Ok((
         WorkbuddyOAuthCompletePayload {
             email: final_email,
@@ -1213,8 +1329,8 @@ async fn refresh_payload_for_account_inner(
             auth_raw: account.auth_raw.clone(),
             profile_raw: resolved_profile_raw,
             usage_raw: user_resource.or_else(|| account.usage_raw.clone()),
-            status: account.status.clone(),
-            status_reason: account.status_reason.clone(),
+            status,
+            status_reason,
         },
         quota_refresh_error,
     ))
@@ -1223,7 +1339,39 @@ async fn refresh_payload_for_account_inner(
 pub async fn refresh_payload_for_account(
     account: &crate::models::workbuddy::WorkbuddyAccount,
 ) -> Result<(WorkbuddyOAuthCompletePayload, Option<String>), String> {
-    refresh_payload_for_account_inner(account, false).await
+    let rotate_now = access_token_needs_refresh(
+        &account.access_token,
+        account.expires_at,
+        chrono::Utc::now().timestamp(),
+    );
+    let (payload, quota_refresh_error) =
+        refresh_payload_for_account_inner(account, false, rotate_now).await?;
+    // 没轮换却仍被拒绝，说明现有 token 已失效：轮换一次后重试。
+    if !rotate_now
+        && account.refresh_token.is_some()
+        && quota_refresh_error
+            .as_deref()
+            .is_some_and(is_auth_rejected_error)
+    {
+        return refresh_payload_for_account_inner(account, false, true).await;
+    }
+    Ok((payload, quota_refresh_error))
+}
+
+/// 会话已知失效时直接轮换并重试，不再先用旧 token 探测。
+pub async fn refresh_payload_for_account_forced(
+    account: &crate::models::workbuddy::WorkbuddyAccount,
+) -> Result<(WorkbuddyOAuthCompletePayload, Option<String>), String> {
+    refresh_payload_for_account_inner(account, false, true).await
+}
+
+/// 切换账号前用资料接口确认 access token 仍被服务端接受。
+pub(crate) async fn probe_access_token(
+    account: &crate::models::workbuddy::WorkbuddyAccount,
+) -> Result<(), String> {
+    fetch_refreshed_profile(account, &account.access_token, account.domain.as_deref())
+        .await
+        .map(|_| ())
 }
 
 pub async fn build_payload_from_token(
@@ -1473,6 +1621,68 @@ mod tests {
             params.get("loginSessionId").map(|value| value.as_ref()),
             Some("00000000-0000-4000-8000-000000000000")
         );
+    }
+
+    /// Only the payload is signed by the fixture; the codec never verifies the signature.
+    fn fixture_jwt(exp: i64) -> String {
+        let payload = URL_SAFE_NO_PAD.encode(format!("{{\"sub\":\"uid\",\"exp\":{exp}}}"));
+        format!("header.{payload}.signature")
+    }
+
+    #[test]
+    fn workbuddy_login_url_uses_official_website_origin() {
+        assert_eq!(
+            to_workbuddy_login_url(
+                "https://copilot.tencent.com/login?platform=workbuddy&state=abc"
+            ),
+            "https://www.workbuddy.cn/login?platform=workbuddy&state=abc"
+        );
+        assert_eq!(
+            to_workbuddy_login_url("https://www.workbuddy.cn/login?state=abc"),
+            "https://www.workbuddy.cn/login?state=abc"
+        );
+        assert_eq!(to_workbuddy_login_url("not a url"), "not a url");
+    }
+
+    #[test]
+    fn rotates_only_when_access_token_is_close_to_expiry() {
+        let now = 1_800_000_000;
+        // 28 天有效期还剩很多：不轮换，避免和官方客户端互相作废 refresh token。
+        assert!(!access_token_needs_refresh(
+            &fixture_jwt(now + 28 * 24 * 60 * 60),
+            None,
+            now
+        ));
+        // 不足一天、已过期：轮换。
+        assert!(access_token_needs_refresh(&fixture_jwt(now + 60 * 60), None, now));
+        assert!(access_token_needs_refresh(&fixture_jwt(now - 1), None, now));
+        // 没有 JWT 声明时看服务端到期时间（毫秒 / 秒），缺失则轮换。
+        assert!(!access_token_needs_refresh(
+            "opaque",
+            Some((now + 3 * 24 * 60 * 60) * 1000),
+            now
+        ));
+        assert!(access_token_needs_refresh("opaque", Some(now + 60 * 60), now));
+        assert!(access_token_needs_refresh("opaque", None, now));
+    }
+
+    #[test]
+    fn recognizes_revoked_refresh_tokens_but_not_network_failures() {
+        for message in [
+            "刷新 token 失败 (code=12153): 12153:refresh token failed:idsvc token: invalid_grant: refresh token revoked (http 401)",
+            "刷新 token 失败 (http=401 Unauthorized): 解析刷新响应失败:eof",
+        ] {
+            assert!(is_token_rejected_error(message), "{message}");
+        }
+        assert!(!is_token_rejected_error(
+            "刷新 token 失败:error sending request for url (https://copilot.tencent.com/v2/plugin/auth/token/refresh)"
+        ));
+        assert!(is_auth_rejected_error(
+            "BUDDY_RESOURCE_HTTP: get-user-resource-free-packages 401"
+        ));
+        assert!(!is_auth_rejected_error(
+            "BUDDY_RESOURCE_NETWORK: error sending request for url"
+        ));
     }
 
     #[test]

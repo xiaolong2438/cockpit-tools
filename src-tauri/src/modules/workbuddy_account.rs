@@ -18,6 +18,14 @@ const ACCOUNTS_INDEX_FILE: &str = "workbuddy_accounts.json";
 const ACCOUNTS_DIR: &str = "workbuddy_accounts";
 const WORKBUDDY_QUOTA_ALERT_COOLDOWN_SECONDS: i64 = 10 * 60;
 const WORKBUDDY_AUTH_FILE_NAME: &str = "workbuddy-desktop.info";
+/// `status` 取值：会话不可用。
+pub(crate) const ACCOUNT_STATUS_ERROR: &str = "error";
+/// `status_reason` 取值：服务端已拒绝该账号的 refresh token。
+pub(crate) const STATUS_REASON_REFRESH_TOKEN_REVOKED: &str = "refresh_token_revoked";
+/// 已标记失效的账号再次发起真实请求的最短间隔。
+const REVOKED_RETRY_INTERVAL_MS: i64 = 60 * 60 * 1000;
+/// 官方 WorkBuddy 桌面端登录会话使用的身份域。
+const WORKBUDDY_CLIENT_DOMAIN: &str = "www.workbuddy.cn";
 
 lazy_static::lazy_static! {
     static ref WORKBUDDY_ACCOUNT_INDEX_LOCK: Mutex<()> = Mutex::new(());
@@ -633,7 +641,33 @@ pub fn upsert_account(payload: WorkbuddyOAuthCompletePayload) -> Result<Workbudd
     Ok(account)
 }
 
-async fn refresh_account_token_once(account_id: &str) -> Result<WorkbuddyAccount, String> {
+fn revoked_retry_pending(account: &WorkbuddyAccount) -> bool {
+    account
+        .quota_query_last_error_at
+        .map(|flagged_at| {
+            chrono::Utc::now().timestamp_millis() - flagged_at < REVOKED_RETRY_INTERVAL_MS
+        })
+        .unwrap_or(false)
+}
+
+/// 会话已被服务端拒绝时展示给用户的原因与恢复方式。
+fn revoked_session_message() -> String {
+    "登录已失效：refresh token 已被服务端吊销。请在 Cockpit Tools 重新登录该账号，或在官方客户端登录后点击「本机导入」。"
+        .to_string()
+}
+
+fn revoked_switch_message(account: &WorkbuddyAccount) -> String {
+    format!(
+        "账号「{}」的登录已失效（refresh token 已被服务端吊销）。为避免把官方客户端也登出，已取消切换。请在 Cockpit Tools 重新登录该账号，或在官方客户端登录后点击「本机导入」。",
+        account.email
+    )
+}
+
+/// `force_rotate` 用于切换前已确认 token 被拒绝的场景：直接轮换，不再先用旧值探测。
+async fn refresh_account_token_once(
+    account_id: &str,
+    force_rotate: bool,
+) -> Result<WorkbuddyAccount, String> {
     let started_at = Instant::now();
     let mut account = load_account(account_id).ok_or_else(|| "账号不存在".to_string())?;
     logger::log_info(&format!(
@@ -641,19 +675,43 @@ async fn refresh_account_token_once(account_id: &str) -> Result<WorkbuddyAccount
         account.id, account.email
     ));
 
-    let (payload, quota_refresh_error) =
-        workbuddy_oauth::refresh_payload_for_account(&account).await?;
+    // 官方客户端持有同一账号的会话时，以它的登录文件为准。
+    if let Some(session) = read_default_client_session(false) {
+        capture_client_session_for_account(&mut account, &session);
+    }
+    let was_revoked =
+        account.status_reason.as_deref() == Some(STATUS_REASON_REFRESH_TOKEN_REVOKED);
+    if was_revoked && !force_rotate && revoked_retry_pending(&account) {
+        logger::log_info(&format!(
+            "[WorkBuddy Refresh] 会话已被服务端拒绝，未到重试时间，本轮跳过: id={}",
+            account.id
+        ));
+        return Ok(account);
+    }
+
+    let previous_access_token = account.access_token.clone();
+    let (payload, quota_refresh_error) = if was_revoked {
+        workbuddy_oauth::refresh_payload_for_account_forced(&account).await?
+    } else {
+        workbuddy_oauth::refresh_payload_for_account(&account).await?
+    };
     let usage_refreshed = quota_refresh_error.is_none()
         && (payload.quota_raw.is_some() || payload.usage_raw.is_some());
     let tags = account.tags.clone();
     let created_at = account.created_at;
     apply_payload(&mut account, payload);
+    let now_ms = chrono::Utc::now().timestamp_millis();
     if let Some(err) = quota_refresh_error {
         account.quota_query_last_error = Some(err);
-        account.quota_query_last_error_at = Some(chrono::Utc::now().timestamp_millis());
+        account.quota_query_last_error_at = Some(now_ms);
     } else {
         account.quota_query_last_error = None;
         account.quota_query_last_error_at = None;
+    }
+    // 会话被服务端拒绝时给出可操作的原因，而不是只留下连续的 401。
+    if account.status_reason.as_deref() == Some(STATUS_REASON_REFRESH_TOKEN_REVOKED) {
+        account.quota_query_last_error = Some(revoked_session_message());
+        account.quota_query_last_error_at = Some(now_ms);
     }
     account.tags = tags;
     account.created_at = created_at;
@@ -665,6 +723,17 @@ async fn refresh_account_token_once(account_id: &str) -> Result<WorkbuddyAccount
 
     let updated = account.clone();
     upsert_account_record(account)?;
+
+    // 本地轮换了 token 且官方客户端登录的正是该账号时写回，避免客户端继续持有
+    // 已被轮换掉的旧值而被登出。
+    if updated.access_token != previous_access_token {
+        if let Err(error) = push_rotated_tokens_to_client(&updated) {
+            logger::log_warn(&format!(
+                "[WorkBuddy Refresh] 回写官方客户端会话失败: id={}, error={}",
+                updated.id, error
+            ));
+        }
+    }
     logger::log_info(&format!(
         "[WorkBuddy Refresh] 刷新完成:id={}, email={}, elapsed={}ms",
         updated.id,
@@ -675,7 +744,7 @@ async fn refresh_account_token_once(account_id: &str) -> Result<WorkbuddyAccount
 }
 
 pub async fn refresh_account_token(account_id: &str) -> Result<WorkbuddyAccount, String> {
-    refresh_account_token_once(account_id).await
+    refresh_account_token_once(account_id, false).await
 }
 
 pub async fn refresh_all_tokens() -> Result<Vec<(String, Result<WorkbuddyAccount, String>)>, String>
@@ -1008,6 +1077,285 @@ pub fn get_default_workbuddy_auth_file_path() -> Option<PathBuf> {
 
 fn workbuddy_logout_marker_path(auth_file: &Path) -> PathBuf {
     PathBuf::from(format!("{}.logged-out", auth_file.to_string_lossy()))
+}
+
+/// 读取官方客户端当前的登录会话；文件不存在或客户端已登出时返回 None。
+fn read_client_session(auth_file: &Path, prepare_key: bool) -> Option<Value> {
+    if !auth_file.exists() || workbuddy_logout_marker_path(auth_file).exists() {
+        return None;
+    }
+    let content = fs::read_to_string(auth_file).ok()?;
+    let value: Value = serde_json::from_str(&content).ok()?;
+    if !workbuddy_auth_crypto::contains_encrypted_wrapper(&value) {
+        return Some(value);
+    }
+    // 读取路径不阻塞等待密钥：拿不到就跳过，后台继续准备，下次再同步。
+    if prepare_key && workbuddy_auth_crypto::prepare().is_err() {
+        return None;
+    }
+    workbuddy_auth_crypto::decode_session(&value).ok()
+}
+
+fn read_default_client_session(prepare_key: bool) -> Option<Value> {
+    let auth_file = get_default_workbuddy_auth_file_path()?;
+    read_client_session(&auth_file, prepare_key)
+}
+
+fn session_access_token(session: &Value) -> Option<&str> {
+    session
+        .get("auth")
+        .and_then(|auth| auth.get("accessToken").or_else(|| auth.get("access_token")))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+}
+
+fn session_uid(session: &Value) -> Option<String> {
+    if let Some(uid) = session
+        .get("account")
+        .and_then(Value::as_object)
+        .and_then(|account| json_object_string_field(account, &["uid", "id"]))
+    {
+        return Some(uid);
+    }
+    session
+        .get("uid")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string)
+        .or_else(|| session_access_token(session).and_then(extract_uid_from_jwt))
+}
+
+fn session_auth_string(session: &Value, keys: &[&str]) -> Option<String> {
+    session
+        .get("auth")
+        .and_then(Value::as_object)
+        .and_then(|auth| json_object_string_field(auth, keys))
+}
+
+fn session_account_string(session: &Value, keys: &[&str]) -> Option<String> {
+    session
+        .get("account")
+        .and_then(Value::as_object)
+        .and_then(|account| json_object_string_field(account, keys))
+}
+
+/// 官方客户端持有同一账号的更新会话时采用它。服务端的 refresh token 会轮换，
+/// 谁刷新谁拿到新值，另一方的旧值随即失效，所以本地快照必须跟着客户端走；
+/// 只接受未过期且不早于本地快照的 token，避免把已轮换的旧值写回。
+fn adopt_client_session(account: &mut WorkbuddyAccount, session: &Value) -> bool {
+    let Some(client_uid) = session_uid(session) else {
+        return false;
+    };
+    if normalize_identity(Some(client_uid.as_str()))
+        != normalize_identity(account.uid.as_deref())
+    {
+        return false;
+    }
+    let Some(client_token) = session_access_token(session) else {
+        return false;
+    };
+    if client_token == account.access_token {
+        return false;
+    }
+    let client_issued = workbuddy_oauth::jwt_claim(client_token, "iat");
+    let stored_issued = workbuddy_oauth::jwt_claim(&account.access_token, "iat");
+    if matches!(
+        (client_issued, stored_issued),
+        (Some(client), Some(stored)) if client < stored
+    ) {
+        return false;
+    }
+    let client_expires = workbuddy_oauth::jwt_claim(client_token, "exp");
+    if client_expires.is_some_and(|exp| exp <= now_ts()) {
+        return false;
+    }
+
+    account.access_token = client_token.to_string();
+    if let Some(refresh_token) = session_auth_string(session, &["refreshToken", "refresh_token"]) {
+        account.refresh_token = Some(refresh_token);
+    }
+    if let Some(token_type) = session_auth_string(session, &["tokenType", "token_type"]) {
+        account.token_type = Some(token_type);
+    }
+    if let Some(domain) = session_auth_string(session, &["domain"]) {
+        account.domain = Some(domain);
+    }
+    let expires_at = session
+        .get("auth")
+        .and_then(Value::as_object)
+        .and_then(|auth| json_object_i64_field(auth, &["expiresAt", "expires_at"]))
+        .filter(|value| *value > 0)
+        .or_else(|| client_expires.map(|exp| exp * 1000));
+    if let Some(expires_at) = expires_at {
+        account.expires_at = Some(expires_at);
+    }
+    if let Some(auth) = session.get("auth") {
+        account.auth_raw = Some(auth.clone());
+    }
+    if let Some(profile) = session.get("account") {
+        account.profile_raw = Some(profile.clone());
+    }
+    if let Some(nickname) = session_account_string(session, &["nickname", "name"]) {
+        account.nickname = Some(nickname);
+    }
+    if let Some(enterprise_id) =
+        session_account_string(session, &["enterpriseId", "enterprise_id"])
+    {
+        account.enterprise_id = Some(enterprise_id);
+    }
+    if let Some(enterprise_name) =
+        session_account_string(session, &["enterpriseName", "enterprise_name"])
+    {
+        account.enterprise_name = Some(enterprise_name);
+    }
+    account.status = Some("normal".to_string());
+    account.status_reason = None;
+    true
+}
+
+/// 采用客户端会话并落盘；返回是否拿到了更新的会话。
+fn capture_client_session_for_account(account: &mut WorkbuddyAccount, session: &Value) -> bool {
+    if !adopt_client_session(account, session) {
+        return false;
+    }
+    match upsert_account_record(account.clone()) {
+        Ok(_) => {
+            logger::log_info(&format!(
+                "[WorkBuddy Account] 已采用官方客户端的最新会话: id={}, email={}",
+                account.id, account.email
+            ));
+            true
+        }
+        Err(error) => {
+            logger::log_warn(&format!(
+                "[WorkBuddy Account] 保存官方客户端会话失败: id={}, error={}",
+                account.id, error
+            ));
+            false
+        }
+    }
+}
+
+/// 把官方客户端登录文件中的最新会话回写到同一 uid 的本地账号。
+fn capture_client_sessions(auth_file: &Path, prepare_key: bool) -> bool {
+    let Some(session) = read_client_session(auth_file, prepare_key) else {
+        return false;
+    };
+    let mut adopted_any = false;
+    for account in list_accounts() {
+        let mut updated = account;
+        adopted_any |= capture_client_session_for_account(&mut updated, &session);
+    }
+    adopted_any
+}
+
+/// Cockpit Tools 轮换了某账号的 token 后，如果官方客户端的登录文件正是该账号，
+/// 把新会话写回，避免客户端继续持有已被轮换掉的旧值而被登出。
+fn push_rotated_tokens_to_client(account: &WorkbuddyAccount) -> Result<bool, String> {
+    let Some(session) = read_default_client_session(false) else {
+        return Ok(false);
+    };
+    let same_account = session_uid(&session)
+        .map(|client_uid| {
+            normalize_identity(Some(client_uid.as_str()))
+                == normalize_identity(account.uid.as_deref())
+        })
+        .unwrap_or(false);
+    if !same_account {
+        return Ok(false);
+    }
+    let mut latest = account.clone();
+    // 客户端那一份更新时以它为准，无需回写。
+    if capture_client_session_for_account(&mut latest, &session) {
+        return Ok(false);
+    }
+    if session_access_token(&session) == Some(account.access_token.as_str()) {
+        return Ok(false);
+    }
+    let auth_file = get_default_workbuddy_auth_file_path()
+        .ok_or_else(|| "无法定位默认 WorkBuddy 登录信息路径".to_string())?;
+    write_account_to_auth_file(account, &auth_file)?;
+    logger::log_info(&format!(
+        "[WorkBuddy Account] 已把轮换后的会话写回官方客户端: id={}",
+        account.id
+    ));
+    Ok(true)
+}
+
+/// 旧版「WorkBuddy 登录」拿到的是 CodeBuddy 身份域的 token；登录会话域为
+/// `www.workbuddy.cn` 的新版官方客户端收到后，业务接口会返回 401 并登出。
+fn legacy_realm_block_reason(account: &WorkbuddyAccount) -> Option<String> {
+    let account_domain = account
+        .domain
+        .as_deref()
+        .map(str::trim)
+        .filter(|domain| !domain.is_empty())?;
+    let legacy_codebuddy_realm = account_domain.eq_ignore_ascii_case("www.codebuddy.cn")
+        || account_domain.eq_ignore_ascii_case("copilot.tencent.com");
+    if !legacy_codebuddy_realm {
+        return None;
+    }
+    let session = read_default_client_session(false)?;
+    let client_domain = session_auth_string(&session, &["domain"])?;
+    if !client_domain.eq_ignore_ascii_case(WORKBUDDY_CLIENT_DOMAIN) {
+        return None;
+    }
+    Some(format!(
+        "账号「{}」是通过旧的登录方式添加的（{} 身份域），当前官方客户端使用 {} 身份域，切换后会被客户端登出。请在 Cockpit Tools 重新登录该账号，或在官方客户端登录后点击「本机导入」。",
+        account.email, account_domain, client_domain
+    ))
+}
+
+/// 切换前的本地校验（不访问网络）：同步官方客户端的最新会话，并拦截已知不可用的会话。
+pub fn check_account_switchable_offline(account_id: &str) -> Result<(), String> {
+    let Some(mut account) = load_account(account_id) else {
+        return Ok(());
+    };
+    if let Some(session) = read_default_client_session(false) {
+        capture_client_session_for_account(&mut account, &session);
+    }
+    if account.status_reason.as_deref() == Some(STATUS_REASON_REFRESH_TOKEN_REVOKED) {
+        return Err(revoked_switch_message(&account));
+    }
+    legacy_realm_block_reason(&account).map_or(Ok(()), Err)
+}
+
+/// 切换账号前的完整校验：同步官方客户端的最新会话后，确认目标账号的 token 仍被
+/// 服务端接受（必要时轮换一次）。宁可拒绝切换，也不把失效会话写进官方客户端把它登出。
+pub async fn ensure_account_switchable(account_id: &str) -> Result<WorkbuddyAccount, String> {
+    let Some(mut account) = load_account(account_id) else {
+        return Err(format!("WorkBuddy account not found: {}", account_id));
+    };
+    if let Some(session) = read_default_client_session(false) {
+        capture_client_session_for_account(&mut account, &session);
+    }
+    if account.status_reason.as_deref() == Some(STATUS_REASON_REFRESH_TOKEN_REVOKED) {
+        return Err(revoked_switch_message(&account));
+    }
+    if let Some(reason) = legacy_realm_block_reason(&account) {
+        return Err(reason);
+    }
+    match workbuddy_oauth::probe_access_token(&account).await {
+        Ok(()) => Ok(account),
+        Err(probe_error) if workbuddy_oauth::is_token_rejected_error(&probe_error) => {
+            // 现有 token 已被拒绝：轮换一次再试。
+            let refreshed = refresh_account_token_once(account_id, true).await?;
+            if refreshed.status_reason.as_deref() == Some(STATUS_REASON_REFRESH_TOKEN_REVOKED) {
+                return Err(revoked_switch_message(&refreshed));
+            }
+            if refreshed.access_token == account.access_token {
+                return Err(format!(
+                    "账号「{}」的登录已失效，且无法刷新 token：{}",
+                    account.email, probe_error
+                ));
+            }
+            Ok(refreshed)
+        }
+        // 网络、解析等无法判定的情况不阻止切换。
+        Err(_) => Ok(account),
+    }
 }
 
 fn parse_local_access_token(value: &Value) -> Option<String> {
@@ -1553,7 +1901,11 @@ fn parse_local_auth_secret(
 pub fn write_account_to_default_client(account: &WorkbuddyAccount) -> Result<(), String> {
     let auth_file = get_default_workbuddy_auth_file_path()
         .ok_or_else(|| "无法定位默认 WorkBuddy 登录信息路径".to_string())?;
-    write_account_to_auth_file(account, &auth_file)
+    // 覆盖登录文件之前，先把官方客户端持有的最新会话回写到对应账号；目标账号就是
+    // 客户端当前登录的账号时，改用刚同步进来的记录。
+    capture_client_sessions(&auth_file, true);
+    let latest = load_account(account.id.as_str());
+    write_account_to_auth_file(latest.as_ref().unwrap_or(account), &auth_file)
 }
 
 fn write_account_to_auth_file(account: &WorkbuddyAccount, auth_file: &Path) -> Result<(), String> {
@@ -2054,5 +2406,148 @@ mod client_auth_session_tests {
         assert!(!workbuddy_auth_crypto::contains_encrypted_wrapper(&written));
         assert_eq!(written["auth"]["accessToken"], "access-redacted");
         write_account_to_auth_file(&test_account(None), &file.path).unwrap();
+    }
+
+    /// Only the payload is signed by the fixture; the codec never verifies the signature.
+    fn fixture_jwt(sub: &str, iat: i64, exp: i64) -> String {
+        let payload = URL_SAFE_NO_PAD.encode(format!(
+            "{{\"sub\":\"{sub}\",\"iat\":{iat},\"exp\":{exp}}}"
+        ));
+        format!("header.{payload}.signature")
+    }
+
+    fn client_session(uid: &str, token: &str, domain: &str) -> Value {
+        json!({
+            "account": { "uid": uid, "nickname": "客户端昵称", "type": "personal" },
+            "auth": {
+                "accessToken": token,
+                "refreshToken": "client-refresh",
+                "tokenType": "Bearer",
+                "domain": domain,
+                "lastRefreshTime": 1
+            }
+        })
+    }
+
+    #[test]
+    fn adopts_newer_client_session_and_clears_revoked_flag() {
+        let now = chrono::Utc::now().timestamp();
+        let mut account = test_account(None);
+        account.status = Some(ACCOUNT_STATUS_ERROR.to_string());
+        account.status_reason = Some(STATUS_REASON_REFRESH_TOKEN_REVOKED.to_string());
+        account.domain = Some("www.workbuddy.cn".to_string());
+
+        let token = fixture_jwt("uid-current", now - 60, now + 86_400);
+        assert!(adopt_client_session(
+            &mut account,
+            &client_session("uid-current", &token, "www.workbuddy.cn")
+        ));
+
+        assert_eq!(account.access_token, token);
+        assert_eq!(account.refresh_token.as_deref(), Some("client-refresh"));
+        assert_eq!(account.domain.as_deref(), Some("www.workbuddy.cn"));
+        // 客户端没给到期时间时退回 JWT 的 exp。
+        assert_eq!(account.expires_at, Some((now + 86_400) * 1000));
+        assert_eq!(account.nickname.as_deref(), Some("客户端昵称"));
+        assert_eq!(account.status.as_deref(), Some("normal"));
+        assert_eq!(account.status_reason, None);
+    }
+
+    #[test]
+    fn ignores_client_session_that_is_not_a_fresher_copy_of_the_account() {
+        let now = chrono::Utc::now().timestamp();
+        let fresh = fixture_jwt("uid-current", now - 60, now + 86_400);
+
+        // 客户端登录的是别的账号。
+        let mut other = test_account(None);
+        other.uid = Some("uid-other".to_string());
+        assert!(!adopt_client_session(
+            &mut other,
+            &client_session("uid-current", &fresh, "www.workbuddy.cn")
+        ));
+        assert_eq!(other.access_token, "access-redacted");
+
+        // token 相同，没有可同步的内容。
+        let mut same = test_account(None);
+        same.access_token = fresh.clone();
+        assert!(!adopt_client_session(
+            &mut same,
+            &client_session("uid-current", &fresh, "www.workbuddy.cn")
+        ));
+
+        // 本地已经轮换到更新的 token，不能把客户端的旧值写回。
+        let rotated = fixture_jwt("uid-current", now - 10, now + 86_400);
+        let mut local_newer = test_account(None);
+        local_newer.access_token = rotated.clone();
+        assert!(!adopt_client_session(
+            &mut local_newer,
+            &client_session("uid-current", &fresh, "www.workbuddy.cn")
+        ));
+        assert_eq!(local_newer.access_token, rotated);
+
+        // 客户端的 token 已过期。
+        let mut untouched = test_account(None);
+        assert!(!adopt_client_session(
+            &mut untouched,
+            &client_session(
+                "uid-current",
+                &fixture_jwt("uid-current", now - 7_200, now - 3_600),
+                "www.workbuddy.cn"
+            )
+        ));
+        assert_eq!(untouched.access_token, "access-redacted");
+    }
+
+    #[test]
+    fn adopted_session_is_written_back_to_the_client_unchanged() {
+        let now = chrono::Utc::now().timestamp();
+        let token = fixture_jwt("uid-current", now - 60, now + 86_400);
+        let mut account = test_account(None);
+        assert!(adopt_client_session(
+            &mut account,
+            &client_session("uid-current", &token, "www.workbuddy.cn")
+        ));
+
+        let written = build_default_client_auth_session(&account);
+        assert_eq!(written["auth"]["accessToken"], token.as_str());
+        assert_eq!(written["auth"]["refreshToken"], "client-refresh");
+        assert_eq!(written["auth"]["domain"], "www.workbuddy.cn");
+        assert_eq!(written["account"]["uid"], "uid-current");
+        assert_eq!(written["account"]["nickname"], "客户端昵称");
+    }
+
+    #[test]
+    fn session_uid_falls_back_to_token_subject() {
+        let now = chrono::Utc::now().timestamp();
+        let legacy = json!({ "auth": { "accessToken": fixture_jwt("uid-from-token", now - 1, now + 60) } });
+        assert_eq!(session_uid(&legacy).as_deref(), Some("uid-from-token"));
+        assert_eq!(
+            session_uid(&json!({ "account": { "uid": " uid-explicit " } })).as_deref(),
+            Some("uid-explicit")
+        );
+        assert_eq!(session_uid(&json!({ "auth": { "accessToken": "not-a-jwt" } })), None);
+    }
+
+    #[test]
+    fn revoked_retry_waits_for_the_backoff_window() {
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        let mut account = test_account(None);
+        assert!(!revoked_retry_pending(&account));
+        account.quota_query_last_error_at = Some(now_ms - 60_000);
+        assert!(revoked_retry_pending(&account));
+        account.quota_query_last_error_at = Some(now_ms - REVOKED_RETRY_INTERVAL_MS - 1_000);
+        assert!(!revoked_retry_pending(&account));
+    }
+
+    #[test]
+    fn only_legacy_codebuddy_realms_can_be_reported() {
+        let mut account = test_account(None);
+        // 官方客户端自身的身份域与其它部署的域名都不涉及旧登录方式。
+        account.domain = Some("www.workbuddy.cn".to_string());
+        assert!(legacy_realm_block_reason(&account).is_none());
+        account.domain = Some("enterprise.example.com".to_string());
+        assert!(legacy_realm_block_reason(&account).is_none());
+        account.domain = None;
+        assert!(legacy_realm_block_reason(&account).is_none());
     }
 }

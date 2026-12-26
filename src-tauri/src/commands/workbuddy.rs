@@ -310,9 +310,9 @@ pub async fn inject_workbuddy_to_vscode(
         account_id
     ));
 
-    let account = workbuddy_account::load_account(&account_id)
-        .ok_or_else(|| format!("WorkBuddy account not found: {}", account_id))?;
-
+    // 先确认目标账号的会话可用，再去动官方客户端：宁可拒绝切换，也不把已失效的
+    // 会话写进客户端导致它被登出。
+    let account = workbuddy_account::ensure_account_switchable(&account_id).await?;
 
     if let Err(err) = crate::modules::workbuddy_instance::update_default_settings(
         Some(Some(account_id.clone())),
@@ -326,8 +326,10 @@ pub async fn inject_workbuddy_to_vscode(
         Some(account_id.as_str()),
     )?;
 
-    let launch_warning = match crate::commands::workbuddy_instance::workbuddy_start_instance(
+    // 目标账号已在上面在线确认过，启动时只做本地校验。
+    let launch_warning = match crate::commands::workbuddy_instance::start_instance(
         "__default__".to_string(),
+        true,
     )
     .await
     {

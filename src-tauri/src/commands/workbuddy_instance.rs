@@ -210,14 +210,45 @@ pub async fn workbuddy_delete_instance(instance_id: String) -> Result<(), String
     modules::workbuddy_instance::delete_instance(&instance_id)
 }
 
+/// 启动实例前确认绑定账号的会话可用：绑定账号会被写进官方客户端的登录文件，
+/// 会话已失效时应直接拒绝，而不是先把客户端停掉再让它被登出。
+///
+/// `prevalidated` 表示调用方（切换账号）已在线确认过，这里只做本地校验。
+async fn ensure_bound_account_usable(
+    bind_account_id: Option<&str>,
+    prevalidated: bool,
+) -> Result<(), String> {
+    let Some(bind_id) = bind_account_id.map(str::trim).filter(|value| !value.is_empty()) else {
+        return Ok(());
+    };
+    if prevalidated {
+        modules::workbuddy_account::check_account_switchable_offline(bind_id)
+    } else {
+        modules::workbuddy_account::ensure_account_switchable(bind_id)
+            .await
+            .map(|_| ())
+    }
+}
+
 #[tauri::command]
 pub async fn workbuddy_start_instance(instance_id: String) -> Result<InstanceProfileView, String> {
+    start_instance(instance_id, false).await
+}
+
+/// `prevalidated` 表示调用方已在线确认过绑定账号的会话可用，这里只做本地校验。
+pub(crate) async fn start_instance(
+    instance_id: String,
+    prevalidated: bool,
+) -> Result<InstanceProfileView, String> {
     modules::process::ensure_workbuddy_launch_path_configured()?;
 
     if instance_id == DEFAULT_INSTANCE_ID {
         let default_dir = modules::workbuddy_instance::get_default_workbuddy_user_data_dir()?;
         let default_dir_str = default_dir.to_string_lossy().to_string();
         let default_settings = modules::workbuddy_instance::load_default_settings()?;
+
+        ensure_bound_account_usable(default_settings.bind_account_id.as_deref(), prevalidated)
+            .await?;
 
         close_workbuddy_instance(&default_dir_str).await?;
         let _ = modules::workbuddy_instance::update_default_pid(None)?;
@@ -257,6 +288,8 @@ pub async fn workbuddy_start_instance(instance_id: String) -> Result<InstancePro
         .into_iter()
         .find(|item| item.id == instance_id)
         .ok_or("实例不存在")?;
+
+    ensure_bound_account_usable(instance.bind_account_id.as_deref(), prevalidated).await?;
 
     close_workbuddy_instance(&instance.user_data_dir).await?;
     let _ = modules::workbuddy_instance::update_instance_pid(&instance.id, None)?;
