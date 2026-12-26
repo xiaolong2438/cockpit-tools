@@ -24,6 +24,8 @@ const CREDENTIAL_PREFIX: &str = "enc:v1:";
 // ZCode 4.x stores every credential as enc:v2:os:<fingerprint>:<nonce>.<tag>.<ct>
 // with a 32-byte AES-256-GCM key kept in the OS keyring (Credential Manager).
 const OS_CREDENTIAL_PREFIX: &str = "enc:v2:os:";
+// 只接入了 Windows 的 Credential Manager；其它平台拿不到密钥，enc:v2:os 凭据保持不可读。
+#[cfg(target_os = "windows")]
 const OS_KEYRING_SERVICE: &str = "ZCode Credential Encryption";
 // 与当前官方 ZCode 3.16.3 保持一致；安装路径可读取时优先使用实际版本。
 const DEFAULT_APP_VERSION: &str = "3.16.3";
@@ -355,29 +357,38 @@ fn decode_component(value: &str) -> Result<Vec<u8>, String> {
 }
 
 /// Path digest used as the keyring account name (matches ZCode's own scheme).
+#[cfg(target_os = "windows")]
 fn os_keyring_account_for_path(path: &Path) -> String {
     format!("{:x}", Sha256::digest(path.to_string_lossy().as_bytes()))
 }
 
 /// Read the 32-byte AES-256-GCM key ZCode 4.x keeps in the OS keyring.
 fn os_credential_key(path: &Path) -> Result<[u8; 32], String> {
-    let account = os_keyring_account_for_path(path);
-    let entry = keyring::Entry::new(OS_KEYRING_SERVICE, &account)
-        .map_err(|_| "ZCODE_OS_KEYRING_UNAVAILABLE".to_string())?;
-    let secret = match entry.get_password() {
-        Ok(value) => value,
-        Err(keyring::Error::NoEntry) => return Err("ZCODE_OS_KEY_NOT_FOUND".to_string()),
-        Err(_) => return Err("ZCODE_OS_KEYRING_UNAVAILABLE".to_string()),
-    };
-    let decoded = URL_SAFE_NO_PAD
-        .decode(secret.trim())
-        .map_err(|_| "ZCODE_OS_KEY_INVALID".to_string())?;
-    if decoded.len() != 32 {
-        return Err("ZCODE_OS_KEY_INVALID".to_string());
+    #[cfg(target_os = "windows")]
+    {
+        let account = os_keyring_account_for_path(path);
+        let entry = keyring::Entry::new(OS_KEYRING_SERVICE, &account)
+            .map_err(|_| "ZCODE_OS_KEYRING_UNAVAILABLE".to_string())?;
+        let secret = match entry.get_password() {
+            Ok(value) => value,
+            Err(keyring::Error::NoEntry) => return Err("ZCODE_OS_KEY_NOT_FOUND".to_string()),
+            Err(_) => return Err("ZCODE_OS_KEYRING_UNAVAILABLE".to_string()),
+        };
+        let decoded = URL_SAFE_NO_PAD
+            .decode(secret.trim())
+            .map_err(|_| "ZCODE_OS_KEY_INVALID".to_string())?;
+        if decoded.len() != 32 {
+            return Err("ZCODE_OS_KEY_INVALID".to_string());
+        }
+        let mut key = [0u8; 32];
+        key.copy_from_slice(&decoded);
+        Ok(key)
     }
-    let mut key = [0u8; 32];
-    key.copy_from_slice(&decoded);
-    Ok(key)
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = path;
+        Err("ZCODE_OS_KEYRING_UNAVAILABLE".to_string())
+    }
 }
 
 fn os_key_fingerprint(key: &[u8; 32]) -> String {
