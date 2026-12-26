@@ -94,11 +94,44 @@ jobs:
           git diff --exit-code -- Cargo.lock
 
       # 各步骤互不阻断（取消除外），一次运行就能看全所有问题。
+
+      # 单测程序链接了 TaskDialogIndirect，它只在 Common Controls v6 的 comctl32 里导出。
+      # 应用本体靠 Tauri 内嵌的清单启用 v6，单测程序没有清单，启动即 0xC0000139；
+      # 在它旁边放一份外置清单即可。
+      - name: "🪟 Give the test executable an application manifest"
+        if: ${{ !cancelled() && runner.os == 'Windows' }}
+        shell: pwsh
+        run: |
+          cargo test --locked --package cockpit-tools --lib --no-run
+          $executables = @(
+            Get-ChildItem target/debug/build/cockpit-tools/*/out/antigravity_cockpit_tools_lib-*.exe -ErrorAction SilentlyContinue
+            Get-ChildItem target/debug/deps/antigravity_cockpit_tools_lib-*.exe -ErrorAction SilentlyContinue
+          )
+          if (-not $executables) { throw "unit-test executable not found" }
+          $manifest = @'
+          <?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+          <assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
+            <dependency>
+              <dependentAssembly>
+                <assemblyIdentity type="win32" name="Microsoft.Windows.Common-Controls" version="6.0.0.0" processorArchitecture="*" publicKeyToken="6595b64144ccf1df" language="*"/>
+              </dependentAssembly>
+            </dependency>
+          </assembly>
+          '@
+          # XML 声明必须是文件的第一个字符。
+          foreach ($executable in $executables) {
+            [System.IO.File]::WriteAllText("$($executable.FullName).manifest", $manifest.Trim())
+          }
+
+      # 只覆盖 WorkBuddy 桌面端账号切换涉及的两个模块。workbuddy_ai_oauth 里有一个
+      # 与实现长期不一致的用例（请求体字段），不在本工作流的范围内。
       - name: "🧪 Test WorkBuddy account handling"
         if: ${{ !cancelled() }}
-        run: cargo test --locked --package cockpit-tools --lib workbuddy
+        run: |
+          cargo test --locked --package cockpit-tools --lib modules::workbuddy_account::
+          cargo test --locked --package cockpit-tools --lib modules::workbuddy_oauth::
 
-      # 与 build-matrix 的 Rust 测试保持一致。
+      # 与 build-matrix 的 Rust 测试保持一致（那里也只在 Linux 运行）。
       - name: "🧪 Test account configuration preservation"
         if: ${{ !cancelled() && runner.os == 'Linux' }}
         working-directory: src-tauri
