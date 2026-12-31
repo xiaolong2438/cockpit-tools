@@ -63,8 +63,21 @@ fn normalize_string(value: Option<&str>) -> Option<String> {
 fn normalize_provider(provider: &str) -> Result<String, String> {
     match provider.trim().to_ascii_lowercase().as_str() {
         "zai" => Ok("zai".to_string()),
+        // ZCode 4.2 logs the China (bigmodel.cn) account in as `zai_cn`; the desktop
+        // client lists it beside `zai` and `bigmodel` as a peer OAuth provider.
+        "zai_cn" => Ok("zai_cn".to_string()),
         "bigmodel" => Ok("bigmodel".to_string()),
         _ => Err("不支持的 ZCode OAuth provider".to_string()),
+    }
+}
+
+/// The `providerFamilyDomain` ZCode's settings understand. Its settings only know the
+/// `zai` and `bigmodel` families; a `zai_cn` login belongs to the bigmodel.cn family.
+fn provider_family_domain(provider: &str) -> &'static str {
+    if provider == "zai" {
+        "zai"
+    } else {
+        "bigmodel"
     }
 }
 
@@ -96,7 +109,7 @@ fn api_key_account_id(provider: &str, api_key: &str) -> String {
 }
 
 fn provider_display_name(provider: &str) -> &'static str {
-    if provider == "bigmodel" {
+    if provider_family_domain(provider) == "bigmodel" {
         "BigModel"
     } else {
         "Z.ai"
@@ -361,10 +374,40 @@ fn decode_component(value: &str) -> Result<Vec<u8>, String> {
         .map_err(|error| format!("解析 ZCode 凭据密文失败: {}", error))
 }
 
+/// Mirror ZCode's `path.resolve()`, the string it hashes for its keyring entry:
+/// native separators, `.`/`..` collapsed, no trailing separator. `PathBuf::join`
+/// leaves a `/` inside ".zcode/v2" untouched on Windows, so hashing the joined path
+/// as-is names an entry that does not exist.
+#[cfg(target_os = "windows")]
+fn zcode_resolved_path(path: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut resolved = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                // `..` folds into the previous component and stops at the root.
+                let last_is_normal =
+                    matches!(resolved.components().next_back(), Some(Component::Normal(_)));
+                if last_is_normal {
+                    resolved.pop();
+                } else if !resolved.has_root() {
+                    resolved.push(component.as_os_str());
+                }
+            }
+            _ => resolved.push(component.as_os_str()),
+        }
+    }
+    resolved
+}
+
 /// Path digest used as the keyring account name (matches ZCode's own scheme).
 #[cfg(target_os = "windows")]
 fn os_keyring_account_for_path(path: &Path) -> String {
-    format!("{:x}", Sha256::digest(path.to_string_lossy().as_bytes()))
+    format!(
+        "{:x}",
+        Sha256::digest(zcode_resolved_path(path).to_string_lossy().as_bytes())
+    )
 }
 
 /// Read the 32-byte AES-256-GCM key ZCode 4.x keeps in the OS keyring.
@@ -376,7 +419,12 @@ fn os_credential_key(path: &Path) -> Result<[u8; 32], String> {
             .map_err(|_| "ZCODE_OS_KEYRING_UNAVAILABLE".to_string())?;
         let secret = match entry.get_password() {
             Ok(value) => value,
-            Err(keyring::Error::NoEntry) => return Err("ZCODE_OS_KEY_NOT_FOUND".to_string()),
+            Err(keyring::Error::NoEntry) => {
+                return Err(format!(
+                    "ZCODE_OS_KEY_NOT_FOUND: {}",
+                    zcode_resolved_path(path).display()
+                ))
+            }
             Err(_) => return Err("ZCODE_OS_KEYRING_UNAVAILABLE".to_string()),
         };
         let decoded = URL_SAFE_NO_PAD
@@ -552,8 +600,15 @@ fn resolve_default_v2_dir() -> Result<PathBuf, String> {
     Ok(resolve_default_v2_dir_for_home(&home))
 }
 
+/// `path.join(base, ".zcode", "v2")` the way ZCode builds it. Joining ".zcode/v2"
+/// in one piece leaves a `/` in the path on Windows; the string is hashed for the
+/// keyring entry, so keep it in the form ZCode computes.
+fn zcode_v2_dir(base: &Path) -> PathBuf {
+    base.join(".zcode").join("v2")
+}
+
 fn resolve_default_v2_dir_for_home(home: &Path) -> PathBuf {
-    let default = home.join(".zcode/v2");
+    let default = zcode_v2_dir(home);
     let setting_path = settings_path_for_home(home);
     if let Ok(content) = fs::read_to_string(setting_path) {
         if let Ok(value) = serde_json::from_str::<Value>(&content) {
@@ -562,7 +617,7 @@ fn resolve_default_v2_dir_for_home(home: &Path) -> PathBuf {
                 .and_then(Value::as_str)
                 .and_then(|v| normalize_string(Some(v)))
             {
-                return PathBuf::from(base).join(".zcode/v2");
+                return zcode_v2_dir(&PathBuf::from(base));
             }
         }
     }
@@ -578,7 +633,7 @@ fn default_config_path() -> Result<PathBuf, String> {
 }
 
 fn settings_path_for_home(home: &Path) -> PathBuf {
-    home.join(".zcode/v2").join(SETTINGS_FILE)
+    zcode_v2_dir(home).join(SETTINGS_FILE)
 }
 
 pub(super) fn default_settings_path() -> Result<PathBuf, String> {
@@ -594,11 +649,11 @@ pub fn default_data_root_dir() -> Result<PathBuf, String> {
 }
 
 pub fn credentials_path_for_instance_root(root: &Path) -> PathBuf {
-    root.join("data/.zcode/v2").join(CREDENTIALS_FILE)
+    zcode_v2_dir(&root.join("data")).join(CREDENTIALS_FILE)
 }
 
 fn config_path_for_instance_root(root: &Path) -> PathBuf {
-    root.join("data/.zcode/v2").join(CONFIG_FILE)
+    zcode_v2_dir(&root.join("data")).join(CONFIG_FILE)
 }
 
 pub(super) fn settings_path_for_instance_root(root: &Path) -> PathBuf {
@@ -892,7 +947,7 @@ fn write_json_map(path: &Path, values: Map<String, Value>, label: &str) -> Resul
 }
 
 fn api_key_provider_spec(provider: &str) -> (&'static str, &'static str, &'static str) {
-    if provider == "bigmodel" {
+    if provider_family_domain(provider) == "bigmodel" {
         (
             BIGMODEL_API_KEY_PROVIDER_ID,
             "Bigmodel - API Key",
@@ -962,10 +1017,11 @@ fn write_auth_mode_to_settings_path(
     path: &Path,
 ) -> Result<(), String> {
     let provider = normalize_provider(provider)?;
+    let family = provider_family_domain(&provider);
     let mut root = read_json_map(path)?;
     root.insert(
         "providerFamilyDomain".to_string(),
-        Value::String(provider.clone()),
+        Value::String(family.to_string()),
     );
     root.insert(
         "providerFamilyDomainUpdatedAt".to_string(),
@@ -977,7 +1033,7 @@ fn write_auth_mode_to_settings_path(
     );
     let family_modes = ensure_object(&mut root, "modelProviderFamilyModes");
     family_modes.insert(
-        provider,
+        family,
         Value::String(
             if auth_mode == ZcodeAuthMode::ApiKey {
                 "apiKey"
@@ -1016,7 +1072,9 @@ fn write_account_to_credentials_path_with_home(
             .as_str()
             .is_some_and(|value| value.starts_with(OS_CREDENTIAL_PREFIX))
     });
-    for provider in ["zai", "bigmodel"] {
+    // Mirror the official session commit: every provider's keys are cleared first,
+    // so a switched-in session never inherits the previous login's tokens.
+    for provider in ["zai", "zai_cn", "bigmodel"] {
         for suffix in ["access_token", "refresh_token", "user_info"] {
             values.remove(&format!("oauth:{}:{}", provider, suffix));
         }
@@ -2023,5 +2081,104 @@ mod tests {
                 .len(),
             2
         );
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn keyring_account_hashes_the_path_zcode_resolved() {
+        // ZCode names its keyring entry after sha256(path.resolve(credentialsFile)).
+        // PathBuf::join keeps the "/" inside ".zcode/v2", so hashing the joined path
+        // as-is looked up an entry that never existed (ZCODE_OS_KEY_NOT_FOUND).
+        let home = Path::new(r"C:\Users\zcode-test");
+        let joined = home.join(".zcode/v2").join(CREDENTIALS_FILE);
+        assert!(joined.to_string_lossy().contains(".zcode/v2"));
+        let expected = format!(
+            "{:x}",
+            Sha256::digest(r"C:\Users\zcode-test\.zcode\v2\credentials.json".as_bytes())
+        );
+        assert_eq!(os_keyring_account_for_path(&joined), expected);
+        let default_path = resolve_default_v2_dir_for_home(home).join(CREDENTIALS_FILE);
+        assert_eq!(os_keyring_account_for_path(&default_path), expected);
+        // dataBaseDir may carry forward slashes or `..`; path.resolve folds both.
+        assert_eq!(
+            os_keyring_account_for_path(Path::new(
+                r"D:/data\..\zcode\.zcode\v2\credentials.json"
+            )),
+            format!(
+                "{:x}",
+                Sha256::digest(r"D:\zcode\.zcode\v2\credentials.json".as_bytes())
+            )
+        );
+        assert_eq!(
+            os_keyring_account_for_path(&credentials_path_for_instance_root(Path::new(
+                r"D:\Instances\one"
+            ))),
+            format!(
+                "{:x}",
+                Sha256::digest(
+                    r"D:\Instances\one\data\.zcode\v2\credentials.json".as_bytes()
+                )
+            )
+        );
+    }
+
+    #[test]
+    fn normalizes_zai_cn_provider() {
+        assert_eq!(normalize_provider("zai_cn").unwrap(), "zai_cn");
+        assert_eq!(normalize_provider(" ZAI_CN ").unwrap(), "zai_cn");
+        assert_eq!(normalize_provider("zai").unwrap(), "zai");
+        assert_eq!(normalize_provider("bigmodel").unwrap(), "bigmodel");
+        assert!(normalize_provider("zai_intl").is_err());
+        assert_eq!(provider_family_domain("zai_cn"), "bigmodel");
+        assert_eq!(provider_family_domain("bigmodel"), "bigmodel");
+        assert_eq!(provider_family_domain("zai"), "zai");
+    }
+
+    #[test]
+    fn zai_cn_session_round_trips_and_stays_in_bigmodel_family() {
+        // ZCode 4.2 commits the China login under `oauth:zai_cn:*` with a zai-shaped
+        // profile, while its settings keep the `bigmodel` family. Switching must clear
+        // the other providers' keys and write this one under its own name.
+        let root = make_temp_dir("zcode-zai-cn");
+        let path = credentials_path_for_instance_root(&root);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(
+            &path,
+            r#"{"oauth:zai:access_token":"stale","oauth:bigmodel:access_token":"stale","oauth:zai_cn:refresh_token":"stale"}"#,
+        )
+        .unwrap();
+
+        let mut account = sample_account();
+        account.provider = "zai_cn".to_string();
+        account.refresh_token = None;
+        let credential_home = Path::new("/Users/zcode-zai-cn");
+        write_account_to_credentials_path_with_home(&account, &path, credential_home).unwrap();
+        let written = read_json_map(&path).unwrap();
+        for stale in [
+            "oauth:zai:access_token",
+            "oauth:bigmodel:access_token",
+            "oauth:zai_cn:refresh_token",
+        ] {
+            assert!(!written.contains_key(stale), "{} should be cleared", stale);
+        }
+        assert!(written.contains_key("oauth:zai_cn:access_token"));
+
+        let restored = account_from_credentials_path_with_home(&path, credential_home).unwrap();
+        assert_eq!(restored.provider, "zai_cn");
+        assert_eq!(restored.access_token, account.access_token);
+        assert!(restored.refresh_token.is_none());
+        let info = official_user_info(&restored);
+        assert_eq!(info["user_id"], "fixture-user");
+        assert_eq!(info["name"], "Fixture User");
+        assert_eq!(info["email"], "fixture@example.com");
+
+        let settings_path = settings_path_for_instance_root(&root);
+        write_auth_mode_to_settings_path(&restored.provider, restored.auth_mode, &settings_path)
+            .unwrap();
+        let settings = read_json_map(&settings_path).unwrap();
+        assert_eq!(settings["providerFamilyDomain"], "bigmodel");
+        assert_eq!(settings["modelProviderFamilyModes"]["bigmodel"], "oauth");
+        assert!(settings["modelProviderFamilyModes"].get("zai_cn").is_none());
+        fs::remove_dir_all(root).unwrap();
     }
 }
