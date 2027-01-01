@@ -887,8 +887,15 @@ fn official_user_info(account: &ZcodeAccount) -> Value {
     let name = string_from(&["name", "customerName", "nickname", "displayName"])
         .or_else(|| account.display_name.clone())
         .unwrap_or_default();
-    let email = string_from(&["email", "mail"]).unwrap_or_default();
-    let avatar = string_from(&["avatar", "avatarUrl", "avatar_url"]).unwrap_or_default();
+    // A stored profile is authoritative even where a field is null; only an account
+    // without any raw profile falls back to the identity kept on the account itself.
+    let stored = raw.is_none().then_some(account);
+    let email = string_from(&["email", "mail"])
+        .or_else(|| stored.and_then(|account| normalize_string(Some(&account.email))))
+        .unwrap_or_default();
+    let avatar = string_from(&["avatar", "avatarUrl", "avatar_url"])
+        .or_else(|| stored.and_then(|account| account.avatar_url.clone()))
+        .unwrap_or_default();
 
     // ZCode 对 bigmodel 走独立适配器（非 GLe 分支）：存储形状必须是
     // {id, username, displayName, avatarUrl?}，其中 id=customerNumber，
