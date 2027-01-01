@@ -133,10 +133,12 @@ jobs:
 
       # ZCode 4.x 凭据加解密与账号切换。keyring 路径哈希的回归用例只在 Windows 有意义，
       # 所以这一步两个平台都要跑，而不是只在 Linux。
+      # zcode_instance 覆盖切换前定位/关闭 ZCode 窗口的进程识别。
       - name: "🧪 Test ZCode account handling"
         if: ${{ !cancelled() }}
         run: |
           cargo test --locked --package cockpit-tools --lib modules::zcode_account::
+          cargo test --locked --package cockpit-tools --lib modules::zcode_instance::
 
       # 与 build-matrix 的 Rust 测试保持一致（那里也只在 Linux 运行）。
       - name: "🧪 Test account configuration preservation"
