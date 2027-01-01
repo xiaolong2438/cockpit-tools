@@ -131,6 +131,13 @@ jobs:
           cargo test --locked --package cockpit-tools --lib modules::workbuddy_account::
           cargo test --locked --package cockpit-tools --lib modules::workbuddy_oauth::
 
+      # ZCode 4.x 凭据加解密与账号切换。keyring 路径哈希的回归用例只在 Windows 有意义，
+      # 所以这一步两个平台都要跑，而不是只在 Linux。
+      - name: "🧪 Test ZCode account handling"
+        if: ${{ !cancelled() }}
+        run: |
+          cargo test --locked --package cockpit-tools --lib modules::zcode_account::
+
       # 与 build-matrix 的 Rust 测试保持一致（那里也只在 Linux 运行）。
       - name: "🧪 Test account configuration preservation"
         if: ${{ !cancelled() && runner.os == 'Linux' }}
