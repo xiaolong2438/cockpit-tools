@@ -637,6 +637,67 @@ pub async fn refresh_token(
         .ok_or_else(|| "刷新响应缺少 data 字段".to_string())
 }
 
+/// 切换前用 refresh token 轮换出的新会话。
+pub(crate) struct WorkbuddyRotatedAuth {
+    pub(crate) token_data: Value,
+    pub(crate) access_token: String,
+    pub(crate) refresh_token: Option<String>,
+    pub(crate) token_type: Option<String>,
+    pub(crate) expires_at: Option<i64>,
+    pub(crate) domain: Option<String>,
+}
+
+fn rotated_auth_string_field(data: &Value, keys: &[&str]) -> Option<String> {
+    keys.iter().find_map(|key| {
+        data.get(*key)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_string)
+    })
+}
+
+fn parse_rotated_auth(token_data: Value) -> Result<WorkbuddyRotatedAuth, String> {
+    let access_token = rotated_auth_string_field(&token_data, &["accessToken", "access_token"])
+        .ok_or_else(|| "刷新 token 响应缺少 accessToken".to_string())?;
+    let refresh_token = rotated_auth_string_field(&token_data, &["refreshToken", "refresh_token"]);
+    let token_type = rotated_auth_string_field(&token_data, &["tokenType", "token_type"]);
+    let domain = rotated_auth_string_field(&token_data, &["domain"]);
+    let expires_at = token_expiry_at(&token_data);
+    Ok(WorkbuddyRotatedAuth {
+        token_data,
+        access_token,
+        refresh_token,
+        token_type,
+        expires_at,
+        domain,
+    })
+}
+
+/// 切换账号前真正轮换一次会话。
+///
+/// WorkBuddy 的 refresh token 是一次性的：旧值被轮换或吊销后，access token 在自身
+/// 过期前仍可能通过资料接口探测，但官方客户端一旦刷新就会 401 并被登出。因此切换前
+/// 必须用 refresh token 真正换一次新令牌，而不能只探测 access token；服务端判定已
+/// 吊销时返回可被 `is_token_rejected_error` 识别的错误，由调用方拒绝切换。
+pub(crate) async fn rotate_session_for_switch(
+    account: &crate::models::workbuddy::WorkbuddyAccount,
+) -> Result<WorkbuddyRotatedAuth, String> {
+    let refresh_token_value = account
+        .refresh_token
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| "账号缺少 refresh token，无法确认会话可续期".to_string())?;
+    let token_data = refresh_token(
+        &account.access_token,
+        refresh_token_value,
+        account.domain.as_deref(),
+    )
+    .await?;
+    parse_rotated_auth(token_data)
+}
+
 pub async fn fetch_dosage_notify(
     access_token: &str,
     uid: Option<&str>,
@@ -1683,6 +1744,38 @@ mod tests {
         assert!(!is_auth_rejected_error(
             "BUDDY_RESOURCE_NETWORK: error sending request for url"
         ));
+    }
+
+    #[test]
+    fn parsed_rotation_extracts_tokens_expiry_and_domain() {
+        let rotated = parse_rotated_auth(json!({
+            "accessToken": " new-access ",
+            "refreshToken": " new-refresh ",
+            "tokenType": "Bearer",
+            "expiresAt": 1_793_368_047_633_i64,
+            "domain": "www.workbuddy.cn",
+            "scope": "openid"
+        }))
+        .unwrap();
+        assert_eq!(rotated.access_token, "new-access");
+        assert_eq!(rotated.refresh_token.as_deref(), Some("new-refresh"));
+        assert_eq!(rotated.token_type.as_deref(), Some("Bearer"));
+        assert_eq!(rotated.expires_at, Some(1_793_368_047_633));
+        assert_eq!(rotated.domain.as_deref(), Some("www.workbuddy.cn"));
+        assert_eq!(rotated.token_data["accessToken"], " new-access ");
+
+        let before = chrono::Utc::now().timestamp_millis();
+        let rotated = parse_rotated_auth(json!({
+            "access_token": "snake-access",
+            "refresh_token": "snake-refresh",
+            "expires_in": 3600
+        }))
+        .unwrap();
+        assert_eq!(rotated.access_token, "snake-access");
+        assert_eq!(rotated.refresh_token.as_deref(), Some("snake-refresh"));
+        assert!(rotated.expires_at.unwrap() >= before + 3_600_000);
+
+        assert!(parse_rotated_auth(json!({ "refreshToken": "only-refresh" })).is_err());
     }
 
     #[test]

@@ -1308,6 +1308,64 @@ fn legacy_realm_block_reason(account: &WorkbuddyAccount) -> Option<String> {
     ))
 }
 
+/// 切换前把轮换得到的新会话写入账号快照。
+fn apply_rotated_auth(
+    account: &mut WorkbuddyAccount,
+    rotated: &workbuddy_oauth::WorkbuddyRotatedAuth,
+) {
+    account.access_token = rotated.access_token.clone();
+    if let Some(refresh_token) = rotated
+        .refresh_token
+        .as_ref()
+        .filter(|value| !value.trim().is_empty())
+    {
+        account.refresh_token = Some(refresh_token.clone());
+    }
+    if let Some(token_type) = rotated
+        .token_type
+        .as_ref()
+        .filter(|value| !value.trim().is_empty())
+    {
+        account.token_type = Some(token_type.clone());
+    }
+    if let Some(expires_at) = rotated.expires_at {
+        account.expires_at = Some(expires_at);
+    }
+    if let Some(domain) = rotated
+        .domain
+        .as_ref()
+        .filter(|value| !value.trim().is_empty())
+    {
+        account.domain = Some(domain.clone());
+    }
+    // 保留 auth_raw 中 scope / refreshExpiresAt / sessionState 等官方字段，
+    // 只覆盖本次刷新返回的鉴权字段，避免旧令牌继续留在快照里。
+    if let Some(auth) = account
+        .auth_raw
+        .as_mut()
+        .and_then(|root| root.get_mut("auth"))
+        .and_then(Value::as_object_mut)
+    {
+        if let Some(data) = rotated.token_data.as_object() {
+            for (key, value) in data {
+                auth.insert(key.clone(), value.clone());
+            }
+        }
+    }
+    account.status = Some("normal".to_string());
+    account.status_reason = None;
+    account.quota_query_last_error = None;
+    account.quota_query_last_error_at = None;
+}
+
+fn mark_refresh_token_revoked(account: &mut WorkbuddyAccount) {
+    let now_ms = chrono::Utc::now().timestamp_millis();
+    account.status = Some(ACCOUNT_STATUS_ERROR.to_string());
+    account.status_reason = Some(STATUS_REASON_REFRESH_TOKEN_REVOKED.to_string());
+    account.quota_query_last_error = Some(revoked_session_message());
+    account.quota_query_last_error_at = Some(now_ms);
+}
+
 /// 切换前的本地校验（不访问网络）：同步官方客户端的最新会话，并拦截已知不可用的会话。
 pub fn check_account_switchable_offline(account_id: &str) -> Result<(), String> {
     let Some(mut account) = load_account(account_id) else {
@@ -1322,8 +1380,11 @@ pub fn check_account_switchable_offline(account_id: &str) -> Result<(), String> 
     legacy_realm_block_reason(&account).map_or(Ok(()), Err)
 }
 
-/// 切换账号前的完整校验：同步官方客户端的最新会话后，确认目标账号的 token 仍被
-/// 服务端接受（必要时轮换一次）。宁可拒绝切换，也不把失效会话写进官方客户端把它登出。
+/// 切换账号前的完整校验：同步官方客户端的最新会话后，确认目标账号的会话确实还能
+/// 续期。access token 未过期不代表会话有效——refresh token 是一次性的，被轮换或吊销
+/// 后 access token 在自身过期前仍可能通过资料探测，但官方客户端随后刷新就会 401 并
+/// 被登出。因此这里必须真正用 refresh token 轮换一次，并只把成功换到的会话交给
+/// 官方客户端；refresh token 已被服务端拒绝时拒绝切换。
 pub async fn ensure_account_switchable(account_id: &str) -> Result<WorkbuddyAccount, String> {
     let Some(mut account) = load_account(account_id) else {
         return Err(format!("WorkBuddy account not found: {}", account_id));
@@ -1337,6 +1398,48 @@ pub async fn ensure_account_switchable(account_id: &str) -> Result<WorkbuddyAcco
     if let Some(reason) = legacy_realm_block_reason(&account) {
         return Err(reason);
     }
+
+    if account
+        .refresh_token
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|value| !value.is_empty())
+    {
+        match workbuddy_oauth::rotate_session_for_switch(&account).await {
+            Ok(rotated) => {
+                apply_rotated_auth(&mut account, &rotated);
+                let updated = upsert_account_record(account)?;
+                if let Err(error) = push_rotated_tokens_to_client(&updated) {
+                    logger::log_warn(&format!(
+                        "[WorkBuddy Refresh] 切换前回写官方客户端会话失败: id={}, error={}",
+                        updated.id, error
+                    ));
+                }
+                logger::log_info(&format!(
+                    "[WorkBuddy Switch] 切换前已轮换目标账号会话: id={}, email={}",
+                    updated.id, updated.email
+                ));
+                return Ok(updated);
+            }
+            Err(error) if workbuddy_oauth::is_token_rejected_error(&error) => {
+                logger::log_warn(&format!(
+                    "[WorkBuddy Switch] 目标账号 refresh token 已被服务端拒绝，已取消切换: id={}, error={}",
+                    account.id, error
+                ));
+                mark_refresh_token_revoked(&mut account);
+                let _ = upsert_account_record(account.clone());
+                return Err(revoked_switch_message(&account));
+            }
+            // 网络等无法判定的错误不阻止切换，回退到 access token 探测。
+            Err(error) => {
+                logger::log_warn(&format!(
+                    "[WorkBuddy Switch] 切换前轮换目标账号会话失败，回退到 access token 探测: id={}, error={}",
+                    account.id, error
+                ));
+            }
+        }
+    }
+
     match workbuddy_oauth::probe_access_token(&account).await {
         Ok(()) => Ok(account),
         Err(probe_error) if workbuddy_oauth::is_token_rejected_error(&probe_error) => {
@@ -2529,6 +2632,56 @@ mod client_auth_session_tests {
             Some("uid-explicit")
         );
         assert_eq!(session_uid(&json!({ "auth": { "accessToken": "not-a-jwt" } })), None);
+    }
+
+    #[test]
+    fn rotated_auth_updates_snapshot_and_clears_revoked_state() {
+        let now = chrono::Utc::now().timestamp();
+        let new_token = fixture_jwt("uid-current", now - 10, now + 86_400);
+        let mut account = test_account(Some(json!({
+            "auth": {
+                "accessToken": "access-redacted",
+                "refreshToken": "refresh-redacted",
+                "scope": "openid profile",
+                "sessionState": "state-1"
+            }
+        })));
+        account.status = Some(ACCOUNT_STATUS_ERROR.to_string());
+        account.status_reason = Some(STATUS_REASON_REFRESH_TOKEN_REVOKED.to_string());
+        account.quota_query_last_error = Some("old error".to_string());
+        account.quota_query_last_error_at = Some(1);
+
+        let rotated = workbuddy_oauth::WorkbuddyRotatedAuth {
+            token_data: json!({
+                "accessToken": new_token.clone(),
+                "refreshToken": "rotated-refresh",
+                "tokenType": "Bearer",
+                "expiresAt": 4_102_444_800_000_i64,
+                "domain": "www.workbuddy.cn"
+            }),
+            access_token: new_token.clone(),
+            refresh_token: Some("rotated-refresh".to_string()),
+            token_type: Some("Bearer".to_string()),
+            expires_at: Some(4_102_444_800_000),
+            domain: Some("www.workbuddy.cn".to_string()),
+        };
+        apply_rotated_auth(&mut account, &rotated);
+
+        assert_eq!(account.access_token, new_token);
+        assert_eq!(account.refresh_token.as_deref(), Some("rotated-refresh"));
+        assert_eq!(account.token_type.as_deref(), Some("Bearer"));
+        assert_eq!(account.expires_at, Some(4_102_444_800_000));
+        assert_eq!(account.domain.as_deref(), Some("www.workbuddy.cn"));
+        let auth = &account.auth_raw.as_ref().unwrap()["auth"];
+        assert_eq!(auth["accessToken"].as_str(), Some(new_token.as_str()));
+        assert_eq!(auth["refreshToken"], "rotated-refresh");
+        // 刷新响应未携带的官方字段保持原值。
+        assert_eq!(auth["scope"], "openid profile");
+        assert_eq!(auth["sessionState"], "state-1");
+        assert_eq!(account.status.as_deref(), Some("normal"));
+        assert_eq!(account.status_reason, None);
+        assert_eq!(account.quota_query_last_error, None);
+        assert_eq!(account.quota_query_last_error_at, None);
     }
 
     #[test]
