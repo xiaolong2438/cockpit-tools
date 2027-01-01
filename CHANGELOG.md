@@ -7,6 +7,21 @@ All notable changes to Cockpit Tools will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ---
+## [1.3.88] - 2027-01-01
+
+### Fixed
+
+- **ZCode 4.x account switching**: the Windows keyring entry was looked up under a path with mixed separators (`.zcode/v2` joined as one component), which never matches the entry ZCode writes, so every switch failed with `ZCODE_OS_KEY_NOT_FOUND`. Resolve the path the same way ZCode does before deriving the keyring account name.
+- **ZCode `zai_cn` accounts**: ZCode 4.2 stores the China (bigmodel.cn) login under the `zai_cn` provider; it is now accepted, written as `oauth:zai_cn:*`, and switching clears the other providers' credentials.
+- **ZCode imported accounts**: accounts imported from JSON without a raw profile keep their stored email and avatar instead of writing empty values.
+
+## [1.3.87] - 2026-12-26
+
+### Fixed
+
+- **WorkBuddy**: Updated the sign-in entry point and pre-switch checks to distinguish network errors from expired authorization and reduce repeated sign-in prompts. Accounts with revoked authorization still require a new sign-in.
+- **ZCode**: Improved account switching with ZCode 4.x on Windows and fixed a build error caused by a Windows-only dependency on other platforms.
+
 ## [1.3.86] - 2026-12-11
 
 ### Fixed

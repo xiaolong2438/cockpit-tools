@@ -7,6 +7,21 @@
 格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.0.0/)。
 
 ---
+## [1.3.88] - 2027-01-01
+
+### 修复
+
+- **ZCode 4.x 切号**：Windows 上系统密钥库条目名是用混入正斜杠的路径（`.zcode/v2` 整体拼接）计算的，始终匹配不上 ZCode 实际写入的条目，切换时报 `ZCODE_OS_KEY_NOT_FOUND`。现与 ZCode 一致，先按路径解析规则归一化再计算条目名。
+- **ZCode `zai_cn` 账号**：ZCode 4.2 将国内（bigmodel.cn）登录记为 `zai_cn`；现已支持该 provider，凭据写入 `oauth:zai_cn:*`，切换时会清理其它 provider 的旧凭据。
+- **ZCode 导入账号**：从 JSON 导入且没有原始 profile 的账号，保留已保存的邮箱和头像，不再写入空值。
+
+## [1.3.87] - 2026-12-26
+
+### 修复
+
+- **WorkBuddy**：调整登录入口和切换前的登录状态检查，区分网络异常与授权失效，减少切换后反复要求登录的情况。已被服务端撤销的授权仍需重新登录。
+- **ZCode**：改进 Windows 上 ZCode 4.x 的账号切换兼容性，修复非 Windows 平台引用 Windows 专用依赖导致的编译错误。
+
 ## [1.3.86] - 2026-12-11
 
 ### 修复
