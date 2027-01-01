@@ -7,6 +7,12 @@ All notable changes to Cockpit Tools will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ---
+## [1.3.89] - 2027-01-02
+
+### Fixed
+
+- **ZCode account switching**: the switcher now closes the running ZCode window before writing the new account, so the client reloads the new login instead of staying on the previous account. ZCode 4.x's `zcode.cjs app-server` and `__zcode-plugin-host` helpers share the main executable and were mistaken for the main window, so only a helper was closed and the window stayed up.
+
 ## [1.3.88] - 2027-01-01
 
 ### Fixed

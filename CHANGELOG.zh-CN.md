@@ -7,6 +7,12 @@
 格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.0.0/)。
 
 ---
+## [1.3.89] - 2027-01-02
+
+### 修复
+
+- **ZCode 切号**：切换前现在会真正关闭正在运行的 ZCode 窗口，使客户端重新加载新账号，而不是停留在旧账号上。ZCode 4.x 的 `zcode.cjs app-server` 与 `__zcode-plugin-host` 辅助进程与主程序共用同一个可执行文件，过去被误判为 ZCode 主窗口，导致只关掉了辅助进程而窗口仍在运行。
+
 ## [1.3.88] - 2027-01-01
 
 ### 修复
