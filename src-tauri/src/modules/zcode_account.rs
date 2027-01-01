@@ -1033,7 +1033,7 @@ fn write_auth_mode_to_settings_path(
     );
     let family_modes = ensure_object(&mut root, "modelProviderFamilyModes");
     family_modes.insert(
-        family,
+        family.to_string(),
         Value::String(
             if auth_mode == ZcodeAuthMode::ApiKey {
                 "apiKey"
