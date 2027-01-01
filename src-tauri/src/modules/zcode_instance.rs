@@ -385,6 +385,13 @@ fn is_helper_command(command: &str) -> bool {
     lower.contains("zcode helper")
         || lower.contains("--type=")
         || lower.contains("crashpad_handler")
+        // ZCode desktop spawns its CLI sidecars (app-server, plugin hosts) as
+        // `ZCode.exe ...\zcode.cjs ...`. They share the main executable's name, so
+        // without this they were matched as ZCode windows: resolve_pid returned a
+        // sidecar pid and the running window was never closed, so a switch never
+        // reloaded the new account.
+        || lower.contains("zcode.cjs")
+        || lower.contains("zcode-runtime-host")
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -846,6 +853,38 @@ mod tests {
                 )
             ]
         );
+    }
+
+    #[test]
+    fn zcode_cli_sidecars_are_not_main_windows() {
+        // ZCode 4.x spawns `zcode.cjs app-server` and `__zcode-plugin-host` sidecars
+        // with the same ZCode.exe binary. Treating them as main windows made
+        // resolve_pid pick a sidecar, so the switch killed a helper and left the
+        // real window (with the old account in memory) on screen.
+        let output = r#"
+41440     1 ZCode
+41443 41440 /Applications/ZCode.app/Contents/Frameworks/ZCode Helper.app/Contents/MacOS/ZCode Helper --type=gpu-process --user-data-dir=/Users/test/Library/Application Support/ZCode --shared-files
+42001 41440 /Applications/ZCode.app/Contents/MacOS/ZCode /Applications/ZCode.app/Contents/Resources/glm/zcode.cjs app-server --stdio --surface desktop
+42002 41440 /Applications/ZCode.app/Contents/MacOS/ZCode /Applications/ZCode.app/Contents/Resources/glm/zcode.cjs __zcode-plugin-host /Users/test/.zcode/cli/plugins/c
+"#;
+        assert_eq!(
+            collect_process_entries_from_ps(output),
+            vec![(
+                41440,
+                Some("/Users/test/Library/Application Support/ZCode".to_string())
+            )]
+        );
+        assert!(is_helper_command(
+            r#""E:\ZCode\ZCode.exe" "E:\ZCode\resources\glm\zcode.cjs" "app-server" "--stdio" "--surface" "desktop""#
+        ));
+        assert!(is_helper_command(
+            r"E:\ZCode\ZCode.exe E:\ZCode\resources\glm\zcode.cjs __zcode-plugin-host C:\Users\test\.zcode\cli\plugins\c"
+        ));
+        assert!(is_helper_command(
+            r"E:\ZCode\resources\tools\runtime-host\zcode-runtime-host.exe \\.\pipe\zcode-runtime-123456"
+        ));
+        assert!(!is_helper_command(r#""E:\ZCode\ZCode.exe""#));
+        assert!(!is_helper_command("ZCode [Work]"));
     }
 
     #[test]
