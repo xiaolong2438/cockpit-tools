@@ -1389,8 +1389,13 @@ fn adopt_client_session(account: &mut WorkbuddyAccount, session: &Value) -> bool
         return false;
     }
 
+    let client_refresh_token = session_auth_string(session, &["refreshToken", "refresh_token"]);
+    let has_new_refresh_token = client_refresh_token.as_deref()
+        .is_some_and(|token| Some(token) != account.refresh_token.as_deref());
+    let was_refresh_revoked =
+        account.status_reason.as_deref() == Some(STATUS_REASON_REFRESH_TOKEN_REVOKED);
     account.access_token = client_token.to_string();
-    if let Some(refresh_token) = session_auth_string(session, &["refreshToken", "refresh_token"]) {
+    if let Some(refresh_token) = client_refresh_token {
         account.refresh_token = Some(refresh_token);
     }
     if let Some(token_type) = session_auth_string(session, &["tokenType", "token_type"]) {
@@ -1427,8 +1432,14 @@ fn adopt_client_session(account: &mut WorkbuddyAccount, session: &Value) -> bool
     {
         account.enterprise_name = Some(enterprise_name);
     }
-    // Reading client auth is not proof that a previously rejected refresh
-    // credential is valid. Only successful rotation/re-login clears rejection.
+    // A changed access token alone cannot restore a revoked refresh credential.
+    // An accepted new pair from the same client's login can restore the account.
+    if !was_refresh_revoked || has_new_refresh_token {
+        account.status = Some("normal".to_string());
+        account.status_reason = None;
+        account.quota_query_last_error = None;
+        account.quota_query_last_error_at = None;
+    }
     true
 }
 
@@ -3064,6 +3075,31 @@ mod client_auth_session_tests {
         assert_eq!(restored.access_token, token);
         assert_eq!(restored.refresh_token.as_deref(), Some("client-refresh"));
         assert_eq!(restored.status_reason, None);
+    }
+
+    #[test]
+    fn access_only_client_update_cannot_restore_revoked_refresh_token() {
+        let now = chrono::Utc::now().timestamp();
+        for keep_refresh in [true, false] {
+            let mut account = test_account(None);
+            account.refresh_token = Some("revoked-refresh".to_string());
+            mark_refresh_token_revoked(&mut account);
+            let token = fixture_jwt("uid-current", now - 1, now + 86_400);
+            let mut session = client_session("uid-current", &token, "www.workbuddy.cn");
+            if keep_refresh {
+                session["auth"]["refreshToken"] = json!("revoked-refresh");
+            } else {
+                session["auth"].as_object_mut().unwrap().remove("refreshToken");
+            }
+            assert!(adopt_client_session(&mut account, &session));
+            assert_eq!(account.access_token, token);
+            assert_eq!(account.refresh_token.as_deref(), Some("revoked-refresh"));
+            assert_eq!(
+                account.status_reason.as_deref(),
+                Some(STATUS_REASON_REFRESH_TOKEN_REVOKED)
+            );
+            assert!(refresh_result(account).is_err());
+        }
     }
 
     #[test]
