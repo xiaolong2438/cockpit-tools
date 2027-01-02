@@ -521,7 +521,12 @@ pub async fn probe_workbuddy_model(
     keep_conversation: Option<bool>,
 ) -> Result<crate::modules::workbuddy_model_probe::WorkbuddyModelProbeResult, String> {
     let account = load_billing_account(account_id).await?;
-    crate::modules::workbuddy_model_probe::probe_model(&account, &model, keep_conversation.unwrap_or(false)).await
+    crate::modules::workbuddy_model_probe::probe_model(
+        &account.account,
+        &model,
+        keep_conversation.unwrap_or(false),
+    )
+    .await
 }
 
 #[tauri::command]
@@ -529,7 +534,7 @@ pub async fn fetch_workbuddy_cloud_models(
     account_id: String,
 ) -> Result<Vec<crate::modules::workbuddy_model_probe::WorkbuddyCloudModel>, String> {
     let account = load_billing_account(account_id).await?;
-    crate::modules::workbuddy_model_probe::fetch_cloud_models(&account).await
+    crate::modules::workbuddy_model_probe::fetch_cloud_models(&account.account).await
 }
 
 // ---- CodeBuddy CN：与 WorkBuddy 同构（额度共享），复用同一套探测/目录逻辑 ----
