@@ -622,14 +622,21 @@ pub async fn refresh_token(
         }
     })?;
 
+    parse_refresh_response(status, body)
+}
+
+fn parse_refresh_response(status: reqwest::StatusCode, body: Value) -> Result<Value, String> {
     let code = body.get("code").and_then(|v| v.as_i64()).unwrap_or(-1);
-    if code != 0 && code != 200 {
+    if !status.is_success() || (code != 0 && code != 200) {
         let msg = body
             .get("message")
             .or_else(|| body.get("msg"))
             .and_then(|v| v.as_str())
             .unwrap_or("unknown error");
-        return Err(format!("刷新 token 失败 (code={}): {}", code, msg));
+        return Err(format!(
+            "刷新 token 失败 (http={}, code={}): {}",
+            status.as_u16(), code, msg
+        ));
     }
 
     body.get("data")
@@ -1744,6 +1751,48 @@ mod tests {
         assert!(!is_auth_rejected_error(
             "BUDDY_RESOURCE_NETWORK: error sending request for url"
         ));
+    }
+
+    #[test]
+    fn refresh_response_keeps_http_auth_rejection_even_without_message() {
+        for body in [
+            json!({ "code": 12153 }),
+            json!({ "code": 0, "data": { "accessToken": "fixture" } }),
+        ] {
+            let error = parse_refresh_response(reqwest::StatusCode::UNAUTHORIZED, body)
+                .unwrap_err();
+            assert!(error.contains("http=401"));
+            assert!(is_token_rejected_error(&error));
+        }
+        let error = parse_refresh_response(
+            reqwest::StatusCode::OK,
+            json!({ "code": 12153, "message": "invalid_grant: refresh token revoked" }),
+        )
+        .unwrap_err();
+        assert!(is_token_rejected_error(&error));
+    }
+
+    #[test]
+    fn refresh_response_distinguishes_server_failure_from_revoked_session() {
+        let error = parse_refresh_response(
+            reqwest::StatusCode::BAD_GATEWAY,
+            json!({ "code": 0, "message": "upstream unavailable", "data": {} }),
+        )
+        .unwrap_err();
+        assert!(error.contains("http=502"));
+        assert!(!is_token_rejected_error(&error));
+        for code in [0, 200] {
+            let data = json!({ "accessToken": "fixture-access", "refreshToken": "fixture-refresh" });
+            assert_eq!(
+                parse_refresh_response(
+                    reqwest::StatusCode::OK,
+                    json!({ "code": code, "data": data.clone() }),
+                )
+                .unwrap(),
+                data
+            );
+        }
+        assert!(parse_refresh_response(reqwest::StatusCode::OK, json!({ "code": 0 })).is_err());
     }
 
     #[test]
