@@ -7,6 +7,20 @@ All notable changes to Cockpit Tools will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ---
+## [1.3.90] - 2027-01-02
+
+### Added
+
+- **WorkBuddy local API (opt-in, loopback only)**: adds a native Chat Completions gateway in the WorkBuddy page (`本地 API`) for ZCode (`openai-compatible`, base URL `http://127.0.0.1:<port>/v1`). Supports `/v1/models`, streaming and non-streaming replies, and basic function tool calls with tool results. Only accounts you select and the backend marks available join the pool.
+
+### Fixed
+
+- **WorkBuddy session ownership and switching**: coordinates token refresh, switching and check-in so older or concurrent results do not overwrite newer credentials. Saves rotated tokens before profile/quota lookups, reuses validated switch state through client restart, and reports revoked refresh sessions instead of showing a skipped or failed refresh as successful.
+
+### Known limitations
+
+- First test build of the local API: only explicit `www.workbuddy.cn` accounts are supported; accounts currently owned by the official desktop client are excluded. Images, video, Responses and Anthropic endpoints are not exposed. End-to-end inference and ZCode tool compatibility still require real-account testing.
+
 ## [1.3.89] - 2027-01-02
 
 ### Fixed
