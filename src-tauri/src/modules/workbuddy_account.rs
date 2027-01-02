@@ -112,18 +112,134 @@ pub fn load_account(account_id: &str) -> Option<WorkbuddyAccount> {
     }
 }
 
+/// Credential fingerprint never leaves the authority/storage boundary.
+pub(crate) fn credential_fingerprint(account: &WorkbuddyAccount) -> [u8; 32] {
+    let bytes = serde_json::to_vec(&(
+        account.credential_generation, &account.access_token, &account.refresh_token,
+        &account.token_type, account.expires_at, &account.domain, &account.uid,
+        &account.enterprise_id,
+    )).expect("credential tuple serializes");
+    Sha256::digest(bytes).into()
+}
+
+fn merge_snapshot_update(
+    expected: &WorkbuddyAccount,
+    updated: &WorkbuddyAccount,
+    latest: &WorkbuddyAccount,
+) -> Result<WorkbuddyAccount, String> {
+    let before = serde_json::to_value(expected).map_err(|e| e.to_string())?;
+    let after = serde_json::to_value(updated).map_err(|e| e.to_string())?;
+    let mut merged = serde_json::to_value(latest).map_err(|e| e.to_string())?;
+    let target = merged.as_object_mut().ok_or("invalid_account")?;
+    let before = before.as_object().ok_or("invalid_account")?;
+    let after = after.as_object().ok_or("invalid_account")?;
+    let administrative_only = before.keys().chain(after.keys())
+        .filter(|key| before.get(*key) != after.get(*key))
+        .all(|key| matches!(key.as_str(), "tags" | "last_used" | "last_switched_at" | "last_checkin_time" | "checkin_streak" | "checkin_rewards" | "web_session_enabled"));
+    if !administrative_only && credential_fingerprint(expected) != credential_fingerprint(latest) {
+        return Err("credentials_changed".to_string());
+    }
+    // Apply only the operation's delta. Omitted optional fields are real removals.
+    for key in before.keys().chain(after.keys()) {
+        if before.get(key) != after.get(key) && key != "credential_generation" {
+            match after.get(key) {
+                Some(value) => { target.insert(key.clone(), value.clone()); }
+                None => { target.remove(key); }
+            }
+        }
+    }
+    let mut merged: WorkbuddyAccount = serde_json::from_value(merged).map_err(|e| e.to_string())?;
+    merged.last_used = merged.last_used.max(latest.last_used);
+    merged.last_switched_at = merged.last_switched_at.max(latest.last_switched_at);
+    merged.credential_generation = latest.credential_generation;
+    if credential_fingerprint(&merged) != credential_fingerprint(latest)
+        || updated.credential_generation > expected.credential_generation {
+        merged.credential_generation = latest.credential_generation.checked_add(1)
+            .ok_or("credential_generation_overflow")?;
+    }
+    if latest.status_reason.as_deref() == Some(STATUS_REASON_REFRESH_TOKEN_REVOKED)
+        && updated.access_token == latest.access_token
+        && updated.refresh_token == latest.refresh_token
+        && updated.credential_generation <= expected.credential_generation {
+        // A later access rejection/metadata response cannot downgrade evidence
+        // of a rejected refresh credential or clear it with an access probe.
+        merged.status = latest.status.clone();
+        merged.status_reason = latest.status_reason.clone();
+        merged.quota_query_last_error = latest.quota_query_last_error.clone();
+        merged.quota_query_last_error_at = latest.quota_query_last_error_at;
+    }
+    Ok(merged)
+}
+
+fn save_snapshot_at(
+    path: &Path,
+    expected: &WorkbuddyAccount,
+    updated: &WorkbuddyAccount,
+) -> Result<WorkbuddyAccount, String> {
+    save_snapshot_at_with(path, expected, updated, |content| {
+        let value: Value = serde_json::from_str(content).map_err(|e| e.to_string())?;
+        if value.get("ciphertext").is_some() {
+            crate::modules::secure_account_storage::deserialize_encrypted_snapshot(content)
+        } else {
+            serde_json::from_value(value).map_err(|e| e.to_string())
+        }
+    }, |account| crate::modules::secure_account_storage::serialize_account_file("workbuddy", account))
+}
+
+fn save_snapshot_at_with(
+    path: &Path,
+    expected: &WorkbuddyAccount,
+    updated: &WorkbuddyAccount,
+    decode: impl Fn(&str) -> Result<WorkbuddyAccount, String>,
+    mut encode: impl FnMut(&WorkbuddyAccount) -> Result<String, String>,
+) -> Result<WorkbuddyAccount, String> {
+    for _ in 0..16 {
+        // A missing/deleted file is never recreated by an in-flight operation.
+        let content = fs::read_to_string(path).map_err(|_| "account_not_found".to_string())?;
+        let latest = decode(&content)?;
+        let merged = merge_snapshot_update(expected, updated, &latest)?;
+        let replacement = encode(&merged)?;
+        // Exact-byte CAS is stronger than a hash CAS, and uses the shared path lock
+        // also used by deletion and deferred credential encryption rewrites.
+        if crate::modules::atomic_write::replace_secret_string_if_matches(path, Some(&content), Some(&replacement))? {
+            return Ok(merged);
+        }
+    }
+    Err("account_busy".to_string())
+}
+
+pub(crate) fn save_account_snapshot(
+    expected: &WorkbuddyAccount,
+    updated: &WorkbuddyAccount,
+) -> Result<WorkbuddyAccount, String> {
+    let _lock = WORKBUDDY_ACCOUNT_INDEX_LOCK.lock().map_err(|_| "account_busy".to_string())?;
+    let saved = save_snapshot_at(&resolve_account_file_path(&expected.id)?, expected, updated)?;
+    let mut index = load_account_index();
+    refresh_summary(&mut index, &saved);
+    save_account_index(&index)?;
+    Ok(saved)
+}
+
 fn save_account_file(account: &WorkbuddyAccount) -> Result<(), String> {
-    let path = resolve_account_file_path(account.id.as_str())?;
-    crate::modules::secure_account_storage::write_account_preserving_switch_time(&path, "workbuddy", account)
-        .map_err(|e| format!("保存账号失败:{}", e))
+    let path = resolve_account_file_path(&account.id)?;
+    if let Some(latest) = load_account(&account.id) {
+        save_snapshot_at(&path, &latest, account)?;
+    } else {
+        let content = crate::modules::secure_account_storage::serialize_account_file("workbuddy", account)?;
+        if !crate::modules::atomic_write::replace_secret_string_if_matches(&path, None, Some(&content))? {
+            return Err("credentials_changed".to_string());
+        }
+    }
+    Ok(())
 }
 
 // Record credential-switch success separately from refresh activity.
 pub fn touch_last_used(account_id: &str) -> Result<(), String> {
     let mut account = load_account(account_id)
         .ok_or_else(|| format!("WorkBuddy account not found: {}", account_id))?;
+    let expected = account.clone();
     account.last_switched_at = Some(now_ts());
-    save_account_file(&account)?;
+    save_account_snapshot(&expected, &account)?;
     Ok(())
 }
 
@@ -198,11 +314,13 @@ fn refresh_summary(index: &mut WorkbuddyAccountIndex, account: &WorkbuddyAccount
 }
 
 fn upsert_account_record(account: WorkbuddyAccount) -> Result<WorkbuddyAccount, String> {
+    let _credential_guard = crate::modules::workbuddy_session_authority::try_credential_write(&account.id)?;
     let _lock = WORKBUDDY_ACCOUNT_INDEX_LOCK
         .lock()
         .map_err(|_| "获取 WorkBuddy 账号锁失败".to_string())?;
     let mut index = load_account_index();
     save_account_file(&account)?;
+    let account = load_account(&account.id).ok_or("account_not_found")?;
     refresh_summary(&mut index, &account);
     save_account_index(&index)?;
     Ok(account)
@@ -448,8 +566,15 @@ fn normalize_account_index(index: &mut WorkbuddyAccountIndex) -> Vec<WorkbuddyAc
     }
 
     if !removed_ids.is_empty() {
+        let guards = loaded.iter().map(|account| crate::modules::workbuddy_session_authority::try_credential_write(&account.id))
+            .collect::<Result<Vec<_>, _>>();
+        let Ok(_guards) = guards else { return loaded; };
         for acc in &normalized {
-            let _ = save_account_file(acc);
+            if let Some(expected) = loaded.iter().find(|before| before.id == acc.id) {
+                if save_snapshot_at(&resolve_account_file_path(&acc.id).unwrap_or_default(), expected, acc).is_err() {
+                    return loaded;
+                }
+            }
         }
         for id in &removed_ids {
             let _ = delete_account_file(id);
@@ -552,9 +677,6 @@ fn apply_payload(account: &mut WorkbuddyAccount, payload: WorkbuddyOAuthComplete
 }
 
 pub fn upsert_account(payload: WorkbuddyOAuthCompletePayload) -> Result<WorkbuddyAccount, String> {
-    let _lock = WORKBUDDY_ACCOUNT_INDEX_LOCK
-        .lock()
-        .map_err(|_| "获取 WorkBuddy 账号锁失败".to_string())?;
     let now = now_ts();
     let mut index = load_account_index();
 
@@ -585,11 +707,15 @@ pub fn upsert_account(payload: WorkbuddyOAuthCompletePayload) -> Result<Workbudd
         .map(|a| a.id)
         .unwrap_or(generated_id);
 
+    let _credential_guard = crate::modules::workbuddy_session_authority::try_credential_write(&account_id)?;
+    let _lock = WORKBUDDY_ACCOUNT_INDEX_LOCK.lock().map_err(|_| "account_busy")?;
+    let mut index = load_account_index();
     let existing = load_account(&account_id);
     let tags = existing.as_ref().and_then(|a| a.tags.clone());
     let created_at = existing.as_ref().map(|a| a.created_at).unwrap_or(now);
 
     let mut account = existing.unwrap_or(WorkbuddyAccount {
+        credential_generation: 0,
         last_switched_at: None,
         id: account_id.clone(),
         email: payload.email.clone(),
@@ -631,6 +757,7 @@ pub fn upsert_account(payload: WorkbuddyOAuthCompletePayload) -> Result<Workbudd
     account.last_used = now;
 
     save_account_file(&account)?;
+    let account = load_account(&account.id).ok_or("account_not_found")?;
     refresh_summary(&mut index, &account);
     save_account_index(&index)?;
 
@@ -671,7 +798,7 @@ fn refresh_result(account: WorkbuddyAccount) -> Result<WorkbuddyAccount, String>
 }
 
 /// `force_rotate` 用于切换前已确认 token 被拒绝的场景：不受失效退避窗口限制，立即重试。
-async fn refresh_account_token_once(
+pub(crate) async fn refresh_account_token_unlocked(
     account_id: &str,
     force_rotate: bool,
 ) -> Result<WorkbuddyAccount, String> {
@@ -682,9 +809,11 @@ async fn refresh_account_token_once(
         account.id, account.email
     ));
 
-    // 官方客户端持有同一账号的会话时，以它的登录文件为准。
-    if let Some(session) = read_default_client_session(false) {
-        capture_client_session_for_account(&mut account, &session);
+    // Never independently refresh the active desktop/shared session. Reading a
+    // newer same-UID client snapshot is safe; rotating its one-use token is not.
+    account = sync_official_client_snapshot(&account)?;
+    if let Some(reason) = desktop_account_unavailable_reason(&account) {
+        return Err(reason);
     }
     let was_revoked =
         account.status_reason.as_deref() == Some(STATUS_REASON_REFRESH_TOKEN_REVOKED);
@@ -696,7 +825,6 @@ async fn refresh_account_token_once(
         return refresh_result(account);
     }
 
-    let previous_access_token = account.access_token.clone();
     let (payload, quota_refresh_error) = if was_revoked {
         workbuddy_oauth::refresh_payload_for_account_forced(&account).await?
     } else {
@@ -704,9 +832,17 @@ async fn refresh_account_token_once(
     };
     let usage_refreshed = quota_refresh_error.is_none()
         && (payload.quota_raw.is_some() || payload.usage_raw.is_some());
+    // OAuth may already have checkpointed a rotation. Merge metadata against
+    // that exact credential generation, not the predecessor read before await.
+    let expected = load_account(account_id).ok_or("account_not_found")?;
+    if expected.access_token != payload.access_token || expected.refresh_token != payload.refresh_token {
+        return Err("credentials_changed".to_string());
+    }
+    account = expected.clone();
     let tags = account.tags.clone();
     let created_at = account.created_at;
     apply_payload(&mut account, payload);
+    let source_error = quota_refresh_error.clone();
     let now_ms = chrono::Utc::now().timestamp_millis();
     if let Some(err) = quota_refresh_error {
         account.quota_query_last_error = Some(err);
@@ -729,17 +865,9 @@ async fn refresh_account_token_once(
     account.last_used = refreshed_at;
 
     // 先保存失效状态，再向调用方报错；不能把跳过或失败的刷新记为成功。
-    let updated = refresh_result(upsert_account_record(account)?)?;
-
-    // 本地轮换了 token 且官方客户端登录的正是该账号时写回，避免客户端继续持有
-    // 已被轮换掉的旧值而被登出。
-    if updated.access_token != previous_access_token {
-        if let Err(error) = push_rotated_tokens_to_client(&updated) {
-            logger::log_warn(&format!(
-                "[WorkBuddy Refresh] 回写官方客户端会话失败: id={}, error={}",
-                updated.id, error
-            ));
-        }
+    let updated = refresh_result(save_account_snapshot(&expected, &account)?)?;
+    if let Some(error) = source_error {
+        return Err(error);
     }
     logger::log_info(&format!(
         "[WorkBuddy Refresh] 刷新完成:id={}, email={}, elapsed={}ms",
@@ -751,7 +879,7 @@ async fn refresh_account_token_once(
 }
 
 pub async fn refresh_account_token(account_id: &str) -> Result<WorkbuddyAccount, String> {
-    refresh_account_token_once(account_id, false).await
+    crate::modules::workbuddy_session_authority::refresh_account(account_id, false).await
 }
 
 pub async fn refresh_all_tokens() -> Result<Vec<(String, Result<WorkbuddyAccount, String>)>, String>
@@ -812,11 +940,10 @@ pub fn update_account_tags(
     tags: Vec<String>,
 ) -> Result<WorkbuddyAccount, String> {
     let mut account = load_account(account_id).ok_or_else(|| "账号不存在".to_string())?;
+    let expected = account.clone();
     account.tags = Some(tags);
     account.last_used = now_ts();
-    let updated = account.clone();
-    upsert_account_record(account)?;
-    Ok(updated)
+    save_account_snapshot(&expected, &account)
 }
 
 pub fn import_from_json(json_content: &str) -> Result<Vec<WorkbuddyAccount>, String> {
@@ -904,6 +1031,7 @@ fn upsert_account_record_from_payload(
     let generated_id = format!("workbuddy_{:x}", md5::compute(identity_seed.as_bytes()));
 
     let account = WorkbuddyAccount {
+        credential_generation: 0,
         last_switched_at: None,
         id: generated_id,
         email: payload.email,
@@ -1108,6 +1236,82 @@ fn read_default_client_session(prepare_key: bool) -> Option<Value> {
     read_client_session(&auth_file, prepare_key)
 }
 
+/// Read-only authority wrappers: no key preparation, credential writes or login.
+pub(crate) fn read_official_client_session() -> Result<Option<Value>, String> {
+    let path = get_default_workbuddy_auth_file_path().ok_or("desktop_session_unknown")?;
+    if workbuddy_logout_marker_path(&path).try_exists().map_err(|_| "desktop_session_unknown")? {
+        return Ok(None);
+    }
+    if !path.try_exists().map_err(|_| "desktop_session_unknown")? {
+        return Ok(None);
+    }
+    let session = read_client_session(&path, false).ok_or("desktop_session_unknown")?;
+    if let (Some(uid), Some(subject)) = (session_uid(&session), session_access_token(&session).and_then(extract_uid_from_jwt)) {
+        if normalize_identity(Some(&uid)) != normalize_identity(Some(&subject)) {
+            return Err("desktop_session_unknown".to_string());
+        }
+    }
+    Ok(Some(session))
+}
+
+pub(crate) fn official_client_session_uid(session: &Value) -> Option<String> {
+    session_uid(session)
+}
+
+pub(crate) fn desktop_account_unavailable_reason(account: &WorkbuddyAccount) -> Option<String> {
+    match crate::modules::provider_current_state::get_current_account_id("workbuddy") {
+        Ok(Some(id)) if id == account.id => return Some("desktop_account_in_use".to_string()),
+        Err(_) => return Some("desktop_session_unknown".to_string()),
+        _ => {}
+    }
+    // Instances use the same shared auth file. Even a stopped bound instance may
+    // be launched independently; do not rotate its session behind its back.
+    match crate::modules::workbuddy_instance::load_instance_store() {
+        Ok(store) => {
+            if store.default_settings.bind_account_id.as_deref() == Some(account.id.as_str())
+                || store.instances.iter().any(|instance| instance.bind_account_id.as_deref() == Some(account.id.as_str())) {
+                return Some("desktop_account_in_use".to_string());
+            }
+        }
+        Err(_) => return Some("desktop_session_unknown".to_string()),
+    }
+    match read_official_client_session() {
+        Ok(Some(session)) => {
+            let Some(uid) = official_client_session_uid(&session) else {
+                return Some("desktop_session_unknown".to_string());
+            };
+            if normalize_identity(Some(&uid)) == normalize_identity(account.uid.as_deref())
+                || session_access_token(&session) == Some(account.access_token.as_str()) {
+                return Some("desktop_account_in_use".to_string());
+            }
+            None
+        }
+        Ok(None) => None,
+        Err(reason) => Some(reason),
+    }
+}
+
+pub(crate) fn sync_official_client_snapshot(account: &WorkbuddyAccount) -> Result<WorkbuddyAccount, String> {
+    let Some(session) = read_official_client_session()? else { return Ok(account.clone()); };
+    let mut updated = account.clone();
+    if adopt_client_session(&mut updated, &session) {
+        save_account_snapshot(account, &updated)
+    } else {
+        Ok(account.clone())
+    }
+}
+
+pub fn mark_api_auth_rejected(expected: &WorkbuddyAccount) -> Result<(), String> {
+    let mut updated = expected.clone();
+    if updated.status_reason.as_deref() != Some(STATUS_REASON_REFRESH_TOKEN_REVOKED) {
+        updated.status = Some(ACCOUNT_STATUS_ERROR.to_string());
+        updated.status_reason = Some("auth_rejected".to_string());
+        updated.quota_query_last_error = Some("auth_rejected".to_string());
+        updated.quota_query_last_error_at = Some(chrono::Utc::now().timestamp_millis());
+    }
+    save_account_snapshot(expected, &updated).map(|_| ())
+}
+
 fn session_access_token(session: &Value) -> Option<&str> {
     session
         .get("auth")
@@ -1174,6 +1378,12 @@ fn adopt_client_session(account: &mut WorkbuddyAccount, session: &Value) -> bool
     ) {
         return false;
     }
+    // A known local rotation can share the predecessor's iat second. Never
+    // adopt a different same-iat/unknown-iat token after any local rotation.
+    if account.credential_generation > 0
+        && !matches!((client_issued, stored_issued), (Some(client), Some(stored)) if client > stored) {
+        return false;
+    }
     let client_expires = workbuddy_oauth::jwt_claim(client_token, "exp");
     if client_expires.is_some_and(|exp| exp <= now_ts()) {
         return false;
@@ -1217,18 +1427,20 @@ fn adopt_client_session(account: &mut WorkbuddyAccount, session: &Value) -> bool
     {
         account.enterprise_name = Some(enterprise_name);
     }
-    account.status = Some("normal".to_string());
-    account.status_reason = None;
+    // Reading client auth is not proof that a previously rejected refresh
+    // credential is valid. Only successful rotation/re-login clears rejection.
     true
 }
 
 /// 采用客户端会话并落盘；返回是否拿到了更新的会话。
 fn capture_client_session_for_account(account: &mut WorkbuddyAccount, session: &Value) -> bool {
+    let expected = account.clone();
     if !adopt_client_session(account, session) {
         return false;
     }
-    match upsert_account_record(account.clone()) {
-        Ok(_) => {
+    match save_account_snapshot(&expected, account) {
+        Ok(saved) => {
+            *account = saved;
             logger::log_info(&format!(
                 "[WorkBuddy Account] 已采用官方客户端的最新会话: id={}, email={}",
                 account.id, account.email
@@ -1365,6 +1577,17 @@ fn apply_rotated_auth(
     account.quota_query_last_error_at = None;
 }
 
+pub(crate) fn checkpoint_rotation(
+    expected: &WorkbuddyAccount,
+    rotated: &workbuddy_oauth::WorkbuddyRotatedAuth,
+) -> Result<WorkbuddyAccount, String> {
+    let mut updated = expected.clone();
+    apply_rotated_auth(&mut updated, rotated);
+    updated.credential_generation = expected.credential_generation.checked_add(1)
+        .ok_or("credential_generation_overflow")?;
+    save_account_snapshot(expected, &updated)
+}
+
 fn mark_refresh_token_revoked(account: &mut WorkbuddyAccount) {
     let now_ms = chrono::Utc::now().timestamp_millis();
     account.status = Some(ACCOUNT_STATUS_ERROR.to_string());
@@ -1393,79 +1616,48 @@ pub fn check_account_switchable_offline(account_id: &str) -> Result<(), String> 
 /// 被登出。因此这里必须真正用 refresh token 轮换一次，并只把成功换到的会话交给
 /// 官方客户端；refresh token 已被服务端拒绝时拒绝切换。
 pub async fn ensure_account_switchable(account_id: &str) -> Result<WorkbuddyAccount, String> {
-    let Some(mut account) = load_account(account_id) else {
-        return Err(format!("WorkBuddy account not found: {}", account_id));
-    };
-    if let Some(session) = read_default_client_session(false) {
-        capture_client_session_for_account(&mut account, &session);
-    }
+    crate::modules::workbuddy_session_authority::prepare_client_switch(account_id)
+        .await.map(|prepared| prepared.account.clone())
+}
+
+/// Caller owns the client gate and account write guard. Never call a locking
+/// wrapper from here (the prepared switch retains both guards through injection).
+pub(crate) async fn ensure_account_switchable_unlocked(account_id: &str) -> Result<WorkbuddyAccount, String> {
+    let stored = load_account(account_id).ok_or("account_not_found")?;
+    let account = sync_official_client_snapshot(&stored)?;
     if account.status_reason.as_deref() == Some(STATUS_REASON_REFRESH_TOKEN_REVOKED) {
         return Err(revoked_switch_message(&account));
     }
-    if let Some(reason) = legacy_realm_block_reason(&account) {
-        return Err(reason);
+    if let Some(reason) = legacy_realm_block_reason(&account) { return Err(reason); }
+    let desktop_reason = desktop_account_unavailable_reason(&account);
+    if desktop_reason.as_deref() == Some("desktop_session_unknown") {
+        return Err("desktop_session_unknown".to_string());
     }
-
-    if account
-        .refresh_token
-        .as_deref()
-        .map(str::trim)
-        .is_some_and(|value| !value.is_empty())
-    {
+    let active_desktop = match read_official_client_session()? {
+        Some(session) => {
+            let uid = official_client_session_uid(&session).ok_or("desktop_session_unknown")?;
+            normalize_identity(Some(&uid)) == normalize_identity(account.uid.as_deref())
+        }
+        None if desktop_reason.is_some() => return Err("desktop_session_unknown".to_string()),
+        None => false,
+    };
+    // Conservative API exclusion of bound IDs does not prove that the desktop
+    // actually holds this session. Only a verified same-UID client skips rotation.
+    if !active_desktop && account.refresh_token.as_deref().is_some_and(|token| !token.trim().is_empty()) {
         match workbuddy_oauth::rotate_session_for_switch(&account).await {
-            Ok(rotated) => {
-                apply_rotated_auth(&mut account, &rotated);
-                let updated = upsert_account_record(account)?;
-                if let Err(error) = push_rotated_tokens_to_client(&updated) {
-                    logger::log_warn(&format!(
-                        "[WorkBuddy Refresh] 切换前回写官方客户端会话失败: id={}, error={}",
-                        updated.id, error
-                    ));
-                }
-                logger::log_info(&format!(
-                    "[WorkBuddy Switch] 切换前已轮换目标账号会话: id={}, email={}",
-                    updated.id, updated.email
-                ));
-                return Ok(updated);
-            }
+            Ok(rotated) => return checkpoint_rotation(&account, &rotated),
             Err(error) if workbuddy_oauth::is_token_rejected_error(&error) => {
-                logger::log_warn(&format!(
-                    "[WorkBuddy Switch] 目标账号 refresh token 已被服务端拒绝，已取消切换: id={}, error={}",
-                    account.id, error
-                ));
-                mark_refresh_token_revoked(&mut account);
-                let _ = upsert_account_record(account.clone());
-                return Err(revoked_switch_message(&account));
+                let mut rejected = account.clone();
+                mark_refresh_token_revoked(&mut rejected);
+                save_account_snapshot(&account, &rejected)?;
+                return Err(revoked_switch_message(&rejected));
             }
-            // 网络等无法判定的错误不阻止切换，回退到 access token 探测。
-            Err(error) => {
-                logger::log_warn(&format!(
-                    "[WorkBuddy Switch] 切换前轮换目标账号会话失败，回退到 access token 探测: id={}, error={}",
-                    account.id, error
-                ));
-            }
+            // Uncertain rotation results must never inject a potentially spent token.
+            Err(error) => return Err(error),
         }
     }
-
-    match workbuddy_oauth::probe_access_token(&account).await {
-        Ok(()) => Ok(account),
-        Err(probe_error) if workbuddy_oauth::is_token_rejected_error(&probe_error) => {
-            // 现有 token 已被拒绝：轮换一次再试。
-            let refreshed = refresh_account_token_once(account_id, true).await?;
-            if refreshed.status_reason.as_deref() == Some(STATUS_REASON_REFRESH_TOKEN_REVOKED) {
-                return Err(revoked_switch_message(&refreshed));
-            }
-            if refreshed.access_token == account.access_token {
-                return Err(format!(
-                    "账号「{}」的登录已失效，且无法刷新 token：{}",
-                    account.email, probe_error
-                ));
-            }
-            Ok(refreshed)
-        }
-        // 网络、解析等无法判定的情况不阻止切换。
-        Err(_) => Ok(account),
-    }
+    workbuddy_oauth::probe_access_token(&account).await?;
+    Ok(account)
 }
 
 fn parse_local_access_token(value: &Value) -> Option<String> {
@@ -2011,11 +2203,19 @@ fn parse_local_auth_secret(
 pub fn write_account_to_default_client(account: &WorkbuddyAccount) -> Result<(), String> {
     let auth_file = get_default_workbuddy_auth_file_path()
         .ok_or_else(|| "无法定位默认 WorkBuddy 登录信息路径".to_string())?;
-    // 覆盖登录文件之前，先把官方客户端持有的最新会话回写到对应账号；目标账号就是
-    // 客户端当前登录的账号时，改用刚同步进来的记录。
-    capture_client_sessions(&auth_file, true);
-    let latest = load_account(account.id.as_str());
-    write_account_to_auth_file(latest.as_ref().unwrap_or(account), &auth_file)
+    // The prepared switch already captured/validated the final client snapshot.
+    // Never reload and inject an unvalidated record or re-enter credential locks.
+    let latest = load_account(&account.id).ok_or("account_not_found")?;
+    if credential_fingerprint(&latest) != credential_fingerprint(account) {
+        return Err("credentials_changed".to_string());
+    }
+    if latest.status_reason.as_deref() == Some(STATUS_REASON_REFRESH_TOKEN_REVOKED) {
+        return Err("revoked_session".to_string());
+    }
+    if latest.status_reason.as_deref() == Some("auth_rejected") {
+        return Err("auth_rejected".to_string());
+    }
+    write_account_to_auth_file(account, &auth_file)
 }
 
 fn write_account_to_auth_file(account: &WorkbuddyAccount, auth_file: &Path) -> Result<(), String> {
@@ -2097,8 +2297,9 @@ fn write_account_to_auth_file(account: &WorkbuddyAccount, auth_file: &Path) -> R
             );
         }
     } else {
-        crate::modules::atomic_write::write_string_atomic(auth_file, &content)
-            .map_err(|e| format!("写入 WorkBuddy 登录信息失败: {}", e))?;
+        if !crate::modules::atomic_write::replace_secret_string_if_matches(auth_file, None, Some(&content))? {
+            return Err("credentials_changed".to_string());
+        }
     }
 
     if let Some(expected_hash) = marker_hash_before {
@@ -2295,6 +2496,7 @@ pub fn update_checkin_info(
     rewards: Option<serde_json::Value>,
 ) -> Result<WorkbuddyAccount, String> {
     let mut account = load_account(account_id).ok_or_else(|| "账号不存在".to_string())?;
+    let expected = account.clone();
 
     if let Some(time) = last_checkin_time {
         account.last_checkin_time = Some(time);
@@ -2303,8 +2505,7 @@ pub fn update_checkin_info(
     account.checkin_rewards = rewards;
 
     account.last_used = now_ts();
-    let updated = account.clone();
-    save_account_file(&account)?;
+    let updated = save_account_snapshot(&expected, &account)?;
 
     logger::log_info(&format!(
         "[WorkBuddy Checkin] 签到信息已更新: account_id={}, streak={}",
@@ -2312,6 +2513,130 @@ pub fn update_checkin_info(
     ));
 
     Ok(updated)
+}
+
+#[cfg(test)]
+mod session_cas_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn account() -> WorkbuddyAccount {
+        serde_json::from_value(json!({"id":"isolated","email":"synthetic@example.invalid",
+            "uid":"synthetic-user","access_token":"synthetic-old","refresh_token":"synthetic-refresh",
+            "domain":"www.workbuddy.cn","created_at":0,"last_used":0})).unwrap()
+    }
+
+    fn decode(content: &str) -> Result<WorkbuddyAccount, String> {
+        serde_json::from_str(content).map_err(|e| e.to_string())
+    }
+
+    fn encode(account: &WorkbuddyAccount) -> Result<String, String> {
+        serde_json::to_string(account).map_err(|e| e.to_string())
+    }
+
+    #[test]
+    fn rotation_merges_latest_unrelated_metadata_and_advances_generation_once() {
+        let expected = account();
+        let mut rotated = expected.clone();
+        rotated.access_token = "synthetic-new".to_string();
+        rotated.refresh_token = Some("synthetic-new-refresh".to_string());
+        let mut latest = expected.clone();
+        latest.tags = Some(vec!["latest-tag".to_string()]);
+        latest.last_switched_at = Some(50);
+        latest.checkin_streak = Some(9);
+        let saved = merge_snapshot_update(&expected, &rotated, &latest).unwrap();
+        assert_eq!(saved.access_token, rotated.access_token);
+        assert_eq!(saved.credential_generation, 1);
+        assert_eq!(saved.tags, latest.tags);
+        assert_eq!(saved.checkin_streak, latest.checkin_streak);
+        assert_eq!(saved.last_switched_at, Some(50));
+    }
+
+    #[test]
+    fn metadata_only_update_preserves_newer_credentials() {
+        let expected = account();
+        let mut tags = expected.clone();
+        tags.tags = Some(vec!["new-tag".to_string()]);
+        let mut latest = expected.clone();
+        latest.access_token = "synthetic-rotated".to_string();
+        latest.credential_generation = 7;
+        let saved = merge_snapshot_update(&expected, &tags, &latest).unwrap();
+        assert_eq!(saved.access_token, latest.access_token);
+        assert_eq!(saved.credential_generation, 7);
+        assert_eq!(saved.tags, tags.tags);
+    }
+
+    #[test]
+    fn stale_failure_rejected_even_when_generation_or_token_alone_changes() {
+        let expected = account();
+        let mut rejected = expected.clone();
+        rejected.status_reason = Some("auth_rejected".to_string());
+        for latest in [
+            { let mut latest = expected.clone(); latest.credential_generation = 1; latest },
+            { let mut latest = expected.clone(); latest.refresh_token = Some("synthetic-new".to_string()); latest },
+        ] {
+            assert_eq!(merge_snapshot_update(&expected, &rejected, &latest).unwrap_err(), "credentials_changed");
+        }
+    }
+
+    #[test]
+    fn access_rejection_does_not_downgrade_known_refresh_revocation() {
+        let expected = account();
+        let mut rejected = expected.clone();
+        rejected.status_reason = Some("auth_rejected".to_string());
+        let mut latest = expected.clone();
+        mark_refresh_token_revoked(&mut latest);
+        let saved = merge_snapshot_update(&expected, &rejected, &latest).unwrap();
+        assert_eq!(saved.status_reason.as_deref(), Some(STATUS_REASON_REFRESH_TOKEN_REVOKED));
+    }
+
+    #[test]
+    fn exact_byte_cas_retries_metadata_race_and_never_resurrects_deletion() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("isolated.json");
+        let expected = account();
+        fs::write(&path, encode(&expected).unwrap()).unwrap();
+        let mut rotated = expected.clone();
+        rotated.access_token = "synthetic-next".to_string();
+        let mut injected_race = false;
+        let saved = save_snapshot_at_with(&path, &expected, &rotated, decode, |value| {
+            if !injected_race {
+                injected_race = true;
+                let mut latest = expected.clone();
+                latest.tags = Some(vec!["concurrent-tag".to_string()]);
+                fs::write(&path, encode(&latest).unwrap()).unwrap();
+            }
+            encode(value)
+        }).unwrap();
+        assert_eq!(saved.tags, Some(vec!["concurrent-tag".to_string()]));
+        assert_eq!(saved.credential_generation, 1);
+        assert_eq!(decode(&fs::read_to_string(&path).unwrap()).unwrap().access_token, rotated.access_token);
+        let mut next = saved.clone();
+        next.access_token = "synthetic-third".to_string();
+        let result = save_snapshot_at_with(&path, &saved, &next, decode, |value| {
+            fs::remove_file(&path).unwrap();
+            encode(value)
+        });
+        assert_eq!(result.unwrap_err(), "account_not_found");
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn known_rotation_never_adopts_same_iat_predecessor() {
+        let jwt = |iat| format!("synthetic.{}.signature", URL_SAFE_NO_PAD.encode(
+            serde_json::to_vec(&json!({"sub":"synthetic-user","iat":iat,"exp":9999999999i64})).unwrap()));
+        let mut account = account();
+        account.access_token = jwt(100);
+        account.credential_generation = 1;
+        let mut predecessor = jwt(100);
+        predecessor.push_str("-different");
+        let session = json!({"account":{"uid":"synthetic-user"},"auth":{"accessToken":predecessor,"refreshToken":"synthetic-old"}});
+        assert!(!adopt_client_session(&mut account, &session));
+        account.status_reason = Some(STATUS_REASON_REFRESH_TOKEN_REVOKED.to_string());
+        let session = json!({"account":{"uid":"synthetic-user"},"auth":{"accessToken":jwt(101),"refreshToken":"synthetic-new"}});
+        assert!(adopt_client_session(&mut account, &session));
+        assert_eq!(account.status_reason.as_deref(), Some(STATUS_REASON_REFRESH_TOKEN_REVOKED));
+    }
 }
 
 #[cfg(test)]

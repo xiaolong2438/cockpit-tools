@@ -431,7 +431,22 @@ pub async fn run_workbuddy_auto_checkin_cycle_if_needed(
     let mut new_schedules = config.account_schedules.clone().unwrap_or_default();
     let target_account_count = target_accounts.len();
 
-    for account in target_accounts {
+    for snapshot in target_accounts {
+        // Keep a read lease throughout status/checkin awaits. Background token
+        // rotation cannot race an operation using this credential snapshot.
+        let lease = match crate::modules::workbuddy_session_authority::acquire_metadata_account(&snapshot.id).await {
+            Ok(lease) => lease,
+            Err(error) => {
+                failed_count += 1;
+                details.push(WorkbuddyAutoCheckinAccountDetail {
+                    account_id: snapshot.id.clone(), email: snapshot.email.clone(),
+                    status: "failed".to_string(), time: Some(format_time_only()),
+                    message: Some(error), credit: None,
+                });
+                continue;
+            }
+        };
+        let account = &lease.account;
         let email_display = if !account.email.trim().is_empty() {
             account.email.clone()
         } else {
@@ -715,6 +730,7 @@ mod tests {
 
         let accounts = vec![
             WorkbuddyAccount {
+                credential_generation: 0,
                 last_switched_at: None,
                 web_session_enabled: Some(false),
                 id: "acc_1".to_string(),
@@ -750,6 +766,7 @@ mod tests {
                 last_used: 0,
             },
             WorkbuddyAccount {
+                credential_generation: 0,
                 last_switched_at: None,
                 web_session_enabled: Some(false),
                 id: "acc_2".to_string(),

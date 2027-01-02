@@ -590,6 +590,11 @@ pub fn run() {
             tauri::async_runtime::spawn(async {
                 modules::codex_local_access::restore_local_access_gateway().await;
             });
+            tauri::async_runtime::spawn(async {
+                if let Err(error) = modules::workbuddy_api::restore().await {
+                    logger::log_warn(&format!("[WorkBuddy API] 启动恢复失败: {error}"));
+                }
+            });
 
             // 实例级网关（provider gateway / 绑定 OAuth 本地网关）启动自愈：宿主重启后按已持久化的
             // profile 绑定与 sidecar 目录重建，避免 Codex 实例指向一个已经不存在的本地端口。
@@ -1533,6 +1538,13 @@ pub fn run() {
             commands::workbuddy::fetch_workbuddy_cloud_models,
             commands::workbuddy::probe_codebuddy_cn_model,
             commands::workbuddy::fetch_codebuddy_cn_cloud_models,
+            // WorkBuddy local API Commands
+            commands::workbuddy_api::get_workbuddy_api_state,
+            commands::workbuddy_api::save_workbuddy_api_config,
+            commands::workbuddy_api::set_workbuddy_api_enabled,
+            commands::workbuddy_api::rotate_workbuddy_api_key,
+            commands::workbuddy_api::get_workbuddy_api_key,
+            commands::workbuddy_api::get_workbuddy_api_models,
             // WorkBuddy AI Commands
             commands::workbuddy_ai::list_workbuddy_ai_accounts,
             commands::workbuddy_ai::delete_workbuddy_ai_account,
@@ -1895,8 +1907,9 @@ pub fn run() {
                     modules::logger::log_info("[Window] 主窗口已销毁，应用继续在托盘运行");
                 } else {
                     let first_shutdown = modules::app_lifecycle::begin_shutdown();
-                    let wait_for_native =
-                        first_shutdown && modules::codex_local_access::native_api_running();
+                    let wait_for_native = first_shutdown
+                        && (modules::codex_local_access::native_api_running()
+                            || modules::workbuddy_api::is_running());
                     if wait_for_native {
                         api.prevent_exit();
                         // An async timeout cannot preempt a synchronous filesystem/process probe.
@@ -1926,8 +1939,17 @@ pub fn run() {
                     tauri::async_runtime::spawn(async move {
                         if tokio::time::timeout(
                             std::time::Duration::from_secs(20),
-                            modules::codex_local_access::shutdown_local_access_gateway_for_app_exit(
-                            ),
+                            async {
+                                let (_, workbuddy_result) = tokio::join!(
+                                    modules::codex_local_access::shutdown_local_access_gateway_for_app_exit(),
+                                    modules::workbuddy_api::shutdown(),
+                                );
+                                if let Err(error) = workbuddy_result {
+                                    modules::logger::log_warn(&format!(
+                                        "[WorkBuddy API] 退出清理失败: {error}"
+                                    ));
+                                }
+                            },
                         )
                         .await
                         .is_err()
@@ -1951,7 +1973,15 @@ pub fn run() {
                 modules::codex_app_injection::stop_all();
                 modules::codex_proxy_engine::shutdown_all();
                 tauri::async_runtime::spawn(async {
-                    modules::codex_local_access::shutdown_local_access_gateway_for_app_exit().await;
+                    let (_, workbuddy_result) = tokio::join!(
+                        modules::codex_local_access::shutdown_local_access_gateway_for_app_exit(),
+                        modules::workbuddy_api::shutdown(),
+                    );
+                    if let Err(error) = workbuddy_result {
+                        modules::logger::log_warn(&format!(
+                            "[WorkBuddy API] 退出清理失败: {error}"
+                        ));
+                    }
                 });
             }
             _ => {}

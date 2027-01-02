@@ -1174,11 +1174,20 @@ async fn fetch_refreshed_profile(
     merge_refreshed_profile(account, &body)
 }
 
+fn combined_refresh_error(token_error: Option<String>, quota_error: Option<String>) -> Option<String> {
+    match (token_error, quota_error) {
+        (Some(token), Some(quota)) => Some(format!("{}; {}", token, quota)),
+        (Some(token), None) => Some(token),
+        (None, quota) => quota,
+    }
+}
+
 async fn refresh_payload_for_account_inner(
     account: &crate::models::workbuddy::WorkbuddyAccount,
     require_user_resource: bool,
     refresh_access_token: bool,
 ) -> Result<(WorkbuddyOAuthCompletePayload, Option<String>), String> {
+    let mut checkpoint = account.clone();
     let mut new_access_token = account.access_token.clone();
     let mut new_refresh_token = account.refresh_token.clone();
     let mut new_expires_at = account.expires_at;
@@ -1197,27 +1206,14 @@ async fn refresh_payload_for_account_inner(
             .await
             {
                 Ok(token_data) => {
-                    new_access_token = token_data
-                        .get("accessToken")
-                        .or_else(|| token_data.get("access_token"))
-                        .and_then(|v| v.as_str())
-                        .unwrap_or(&account.access_token)
-                        .to_string();
-
-                    new_refresh_token = token_data
-                        .get("refreshToken")
-                        .or_else(|| token_data.get("refresh_token"))
-                        .and_then(|v| v.as_str())
-                        .map(|s| s.to_string())
-                        .or_else(|| account.refresh_token.clone());
-
-                    new_expires_at = token_expiry_at(&token_data).or(account.expires_at);
-
-                    new_domain = token_data
-                        .get("domain")
-                        .and_then(|v| v.as_str())
-                        .map(|s| s.to_string())
-                        .or_else(|| account.domain.clone());
+                    let rotated = parse_rotated_auth(token_data)?;
+                    // Commit one-use credentials before ANY profile/quota await.
+                    // The authority's owned worker survives caller cancellation.
+                    checkpoint = crate::modules::workbuddy_account::checkpoint_rotation(account, &rotated)?;
+                    new_access_token = checkpoint.access_token.clone();
+                    new_refresh_token = checkpoint.refresh_token.clone();
+                    new_expires_at = checkpoint.expires_at;
+                    new_domain = checkpoint.domain.clone();
                 }
                 Err(e) => {
                     logger::log_warn(&format!(
@@ -1230,7 +1226,8 @@ async fn refresh_payload_for_account_inner(
         }
     }
 
-    let (resolved_account, profile_refreshed) =
+    let account = &checkpoint;
+    let (resolved_account, _profile_refreshed) =
         match fetch_refreshed_profile(account, &new_access_token, new_domain.as_deref()).await {
             Ok(updated) => (updated, true),
             Err(error) => {
@@ -1355,13 +1352,11 @@ async fn refresh_payload_for_account_inner(
     let final_email =
         normalize_non_empty(Some(resolved_email.as_str())).unwrap_or_else(|| account.email.clone());
 
-    // 服务端已拒绝 refresh token 时留下标记，上层据此停止复用并在切换前拦截；
-    // 本轮资料请求成功则说明会话仍可用，清除标记。
+    // Preserve refresh rejection independently from profile/access-token success.
+    // Only the already-committed successful credential rotation clears it.
     let session_rejected = token_refresh_error
         .as_deref()
         .is_some_and(is_token_rejected_error);
-    let was_rejected = account.status_reason.as_deref()
-        == Some(crate::modules::workbuddy_account::STATUS_REASON_REFRESH_TOKEN_REVOKED);
     let (status, status_reason) = if session_rejected {
         (
             Some(crate::modules::workbuddy_account::ACCOUNT_STATUS_ERROR.to_string()),
@@ -1370,11 +1365,14 @@ async fn refresh_payload_for_account_inner(
                     .to_string(),
             ),
         )
-    } else if profile_refreshed && was_rejected {
-        (Some("normal".to_string()), None)
     } else {
+        // An access/profile probe never validates a rejected refresh token.
+        // checkpoint_rotation is the only refresh path clearing this marker.
         (account.status.clone(), account.status_reason.clone())
     };
+    // Preserve the source token error even when quota succeeds, and preserve both
+    // errors when quota also fails. A transient error must not become success.
+    quota_refresh_error = combined_refresh_error(token_refresh_error, quota_refresh_error);
 
     Ok((
         WorkbuddyOAuthCompletePayload {
@@ -1607,6 +1605,15 @@ pub async fn build_payload_from_token(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn token_error_is_preserved_even_if_quota_succeeds_or_also_fails() {
+        assert_eq!(combined_refresh_error(Some("HTTP=401 invalid_grant".to_string()), None).as_deref(), Some("HTTP=401 invalid_grant"));
+        assert_eq!(combined_refresh_error(Some("token transport failure".to_string()), Some("quota failure".to_string())).as_deref(),
+            Some("token transport failure; quota failure"));
+        assert_eq!(combined_refresh_error(None, Some("quota failure".to_string())).as_deref(), Some("quota failure"));
+        assert_eq!(combined_refresh_error(None, None), None);
+    }
 
     fn personal_account() -> crate::models::workbuddy::WorkbuddyAccount {
         serde_json::from_value(json!({

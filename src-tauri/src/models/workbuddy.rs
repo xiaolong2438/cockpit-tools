@@ -15,6 +15,9 @@ pub struct WorkbuddyAccount {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tags: Option<Vec<String>>,
 
+    /// Monotonic local credential version; historical records start at zero.
+    #[serde(default)]
+    pub credential_generation: u64,
     pub access_token: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub refresh_token: Option<String>,

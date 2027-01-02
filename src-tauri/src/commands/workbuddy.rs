@@ -34,7 +34,7 @@ pub async fn get_workbuddy_credit_packages(
     locale: String,
 ) -> Result<serde_json::Value, String> {
     let account = load_billing_account(account_id).await?;
-    workbuddy_oauth::fetch_credit_packages(&account, &package_codes, expired, page, &locale).await
+    workbuddy_oauth::fetch_credit_packages(&account.account, &package_codes, expired, page, &locale).await
 }
 
 #[tauri::command]
@@ -42,14 +42,11 @@ pub async fn get_workbuddy_recent_credit_usage(
     account_id: String,
 ) -> Result<Vec<serde_json::Value>, String> {
     let account = load_billing_account(account_id).await?;
-    workbuddy_oauth::fetch_recent_credit_usage(&account).await
+    workbuddy_oauth::fetch_recent_credit_usage(&account.account).await
 }
 
-async fn load_billing_account(account_id: String) -> Result<WorkbuddyAccount, String> {
-    tauri::async_runtime::spawn_blocking(move || workbuddy_account::load_account(&account_id))
-        .await
-        .map_err(|error| error.to_string())?
-        .ok_or_else(|| "WORKBUDDY_ACCOUNT_NOT_FOUND".to_string())
+async fn load_billing_account(account_id: String) -> Result<crate::modules::workbuddy_session_authority::ApiAccountLease, String> {
+    crate::modules::workbuddy_session_authority::acquire_metadata_account(&account_id).await
 }
 
 #[tauri::command]
@@ -312,74 +309,34 @@ pub async fn inject_workbuddy_to_vscode(
 
     // 先确认目标账号的会话可用，再去动官方客户端：宁可拒绝切换，也不把已失效的
     // 会话写进客户端导致它被登出。
-    let account = workbuddy_account::ensure_account_switchable(&account_id).await?;
+    let prepared = crate::modules::workbuddy_session_authority::prepare_client_switch(&account_id).await?;
+    let account = prepared.account.clone();
 
-    if let Err(err) = crate::modules::workbuddy_instance::update_default_settings(
-        Some(Some(account_id.clone())),
-        None,
-        Some(false),
-    ) {
-        logger::log_warn(&format!("更新 WorkBuddy 默认实例绑定账号失败：{}", err));
-    }
-    crate::modules::provider_current_state::set_current_account_id(
-        "workbuddy",
-        Some(account_id.as_str()),
-    )?;
-
-    // 目标账号已在上面在线确认过，启动时只做本地校验。
-    let launch_warning = match crate::commands::workbuddy_instance::start_instance(
-        "__default__".to_string(),
-        true,
-    )
-    .await
-    {
-        Ok(_) => None,
-        Err(err) => {
-            if err.starts_with("APP_PATH_NOT_FOUND:") || err.contains("启动 WorkBuddy 失败") {
-                logger::log_warn(&format!("WorkBuddy 默认实例启动失败：{}", err));
-                // 保持既有行为：即使应用路径异常，认证切换仍然落盘。由于此时无法
-                // 确认官方进程已退出，不在这里执行可能较慢的会话目录合并。
-                let account_to_write = account.clone();
-                let write_result = tauri::async_runtime::spawn_blocking(move || {
-                    workbuddy_account::write_account_to_default_client(&account_to_write)
-                })
-                .await
-                .map_err(|error| format!("WorkBuddy 账号切换后台任务失败: {}", error));
-                if err.starts_with("APP_PATH_NOT_FOUND:") {
-                    let _ = app.emit(
-                        "app:path_missing",
-                        serde_json::json!({ "app": "workbuddy", "retry": { "kind": "default" } }),
-                    );
-                }
-                write_result??;
-                Some(err)
-            } else {
-                return Err(err);
-            }
+    // Retain the exact validated account and both owned guards through shutdown,
+    // final recheck and injection. Do not publish a current account on failure.
+    if let Err(error) = crate::commands::workbuddy_instance::start_instance(
+        "__default__".to_string(), Some(prepared),
+    ).await {
+        if error.starts_with("APP_PATH_NOT_FOUND:") {
+            let _ = app.emit("app:path_missing", serde_json::json!({
+                "app": "workbuddy", "retry": { "kind": "default" }
+            }));
         }
-    };
+        return Err(error);
+    }
+    crate::modules::workbuddy_instance::update_default_settings(
+        Some(Some(account_id.clone())), None, Some(false),
+    )?;
+    crate::modules::provider_current_state::set_current_account_id("workbuddy", Some(&account_id))?;
 
     workbuddy_account::touch_last_used(&account_id)?;
     let _ = crate::modules::tray::update_tray_menu(&app);
 
-    if let Some(err) = launch_warning {
-        logger::log_warn(&format!(
-            "[WorkBuddy Switch] 切号完成但启动失败：account_id={}, email={}, elapsed={}ms, error={}",
-            account.id,
-            account.email,
-            started_at.elapsed().as_millis(),
-            err
-        ));
-        Ok(format!("切换完成，但 WorkBuddy 启动失败：{}", err))
-    } else {
-        logger::log_info(&format!(
-            "[WorkBuddy Switch] 切号成功：account_id={}, email={}, elapsed={}ms",
-            account.id,
-            account.email,
-            started_at.elapsed().as_millis()
-        ));
-        Ok(format!("切换完成：{}", account.email))
-    }
+    logger::log_info(&format!(
+        "[WorkBuddy Switch] 切号成功：account_id={}, email={}, elapsed={}ms",
+        account.id, account.email, started_at.elapsed().as_millis()
+    ));
+    Ok(format!("切换完成：{}", account.email))
 }
 
 #[tauri::command]

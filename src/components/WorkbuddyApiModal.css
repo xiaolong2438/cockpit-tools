@@ -1,0 +1,42 @@
+.workbuddy-api-modal {
+  width: min(860px, calc(100vw - 32px));
+  max-height: calc(100vh - 48px);
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+.workbuddy-api-modal .modal-header h2 { display: flex; align-items: center; gap: 8px; }
+.workbuddy-api-body { overflow-y: auto; min-height: 0; }
+.workbuddy-api-body p { margin: 8px 0; line-height: 1.6; }
+.workbuddy-api-section { padding: 16px 0; border-top: 1px solid var(--border); }
+.workbuddy-api-section h3 { margin: 0 0 8px; font-size: 15px; }
+.workbuddy-api-row { display: flex; align-items: center; flex-wrap: wrap; gap: 10px; margin: 8px 0; }
+.workbuddy-api-row h3 { margin: 0; margin-inline-end: auto; }
+.workbuddy-api-row input[type="number"] {
+  width: 100px;
+  padding: 6px 8px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  color: var(--text-primary);
+  background: var(--bg-card);
+}
+.workbuddy-api-hint { color: var(--text-secondary); font-size: 13px; }
+.workbuddy-api-warning, .workbuddy-api-reset { padding: 10px; border: 1px solid var(--border); border-radius: 8px; background: var(--bg-tertiary); font-size: 13px; }
+.workbuddy-api-error { color: var(--danger, #dc2626); white-space: pre-wrap; overflow-wrap: anywhere; font-size: 13px; }
+.workbuddy-api-status { border: 1px solid var(--border); border-radius: 12px; padding: 3px 10px; font-size: 12px; }
+.workbuddy-api-status.running { color: var(--success, #16a34a); }
+.workbuddy-api-status.error { color: var(--danger, #dc2626); }
+.workbuddy-api-accounts { max-height: 220px; overflow-y: auto; margin: 12px 0; }
+.workbuddy-api-account { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; padding: 8px 0; overflow-wrap: anywhere; }
+.workbuddy-api-account .workbuddy-api-hint { margin-inline-start: auto; }
+.workbuddy-api-models { display: flex; flex-wrap: wrap; gap: 8px; }
+.workbuddy-api-modal code { overflow-wrap: anywhere; }
+.workbuddy-api-models code { padding: 4px 8px; border-radius: 6px; background: var(--bg-tertiary); }
+.workbuddy-api-table-scroll { overflow-x: auto; }
+.workbuddy-api-table { border-collapse: collapse; width: 100%; font-size: 12px; }
+.workbuddy-api-table th, .workbuddy-api-table td { text-align: start; padding: 8px; border-bottom: 1px solid var(--border); overflow-wrap: anywhere; }
+.workbuddy-api-table th { color: var(--text-secondary); white-space: nowrap; }
+@media (max-width: 600px) {
+  .workbuddy-api-modal { max-height: calc(100vh - 24px); }
+  .workbuddy-api-account .workbuddy-api-hint { margin-inline-start: 0; flex-basis: 100%; }
+}

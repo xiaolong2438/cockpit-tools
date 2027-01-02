@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from 'react';
-import { AlertTriangle, ChevronRight, Crosshair, X } from 'lucide-react';
+import { AlertTriangle, ChevronRight, Crosshair, Server, X } from 'lucide-react';
 import { PlatformOverviewTabsHeader, PlatformOverviewTab } from '../components/platform/PlatformOverviewTabsHeader';
 import { WorkbuddyInstancesContent } from './WorkbuddyInstancesPage';
 import { useWorkbuddyAccountStore } from '../stores/useWorkbuddyAccountStore';
@@ -25,6 +25,7 @@ import {
   subscribeWorkbuddyProbeStatus,
 } from '../utils/workbuddyProbeStatus';
 import { WorkbuddyModelProbeModal } from '../components/workbuddy/WorkbuddyModelProbeModal';
+import { WorkbuddyApiModal } from '../components/WorkbuddyApiModal';
 
 const WORKBUDDY_FLOW_NOTICE_COLLAPSED_KEY = 'agtools.workbuddy.flow_notice_collapsed';
 
@@ -94,6 +95,7 @@ export function WorkbuddyAccountsPage() {
   const [activeTab, setActiveTab] = useState<PlatformOverviewTab>('overview');
   const [creditAccountId, setCreditAccountId] = useState<string | null>(null);
   const [probeOpen, setProbeOpen] = useState(false);
+  const [apiOpen, setApiOpen] = useState(false);
   const [probeAccountId, setProbeAccountId] = useState<string | null>(null);
   const [selectedAccountIds, setSelectedAccountIds] = useState<string[]>([]);
   const [probeVersion, setProbeVersion] = useState(0);
@@ -223,6 +225,10 @@ export function WorkbuddyAccountsPage() {
   return (
     <div className={`ghcp-accounts-page ${workbuddyPlatformConfig.pageClassName}`}>
       <div className="page-toolbar workbuddy-probe-toolbar">
+        <button type="button" className="btn btn-secondary btn-sm" onClick={() => setApiOpen(true)}>
+          <Server size={14} aria-hidden="true" />
+          {page.t('workbuddy.api.title', 'WorkBuddy Local API')}
+        </button>
         <button
           type="button"
           className="btn btn-secondary btn-sm"
@@ -260,6 +266,7 @@ export function WorkbuddyAccountsPage() {
           onClose={() => setCreditAccountId(null)}
         />
       )}
+      <WorkbuddyApiModal isOpen={apiOpen} onClose={() => setApiOpen(false)} maskAccountText={page.maskAccountText} />
       {probeOpen && (
         <WorkbuddyModelProbeModal
           accounts={store.accounts}

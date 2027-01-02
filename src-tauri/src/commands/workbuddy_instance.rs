@@ -5,49 +5,23 @@ use crate::modules;
 
 const DEFAULT_INSTANCE_ID: &str = "__default__";
 
+use crate::modules::workbuddy_session_authority::PreparedClientSwitch;
+
 async fn inject_bound_account_for_instance_start(
     user_data_dir: &str,
-    bind_account_id: Option<&str>,
-) -> Result<(), String> {
-    let bind_id = bind_account_id
-        .map(str::trim)
-        .filter(|value| !value.is_empty());
-    let Some(bind_id) = bind_id else {
-        return Ok(());
-    };
-
+    prepared: Option<PreparedClientSwitch>,
+) -> Result<Option<PreparedClientSwitch>, String> {
+    let Some(mut prepared) = prepared else { return Ok(None); };
+    modules::workbuddy_session_authority::recheck_client_switch(&mut prepared).await?;
     let user_data_dir = user_data_dir.to_string();
-    let bind_id = bind_id.to_string();
     tauri::async_runtime::spawn_blocking(move || {
-        inject_bound_account_for_instance_start_blocking(&user_data_dir, &bind_id)
-    })
-    .await
-    .map_err(|error| format!("WorkBuddy 账号切换后台任务失败: {}", error))?
-}
-
-fn inject_bound_account_for_instance_start_blocking(
-    user_data_dir: &str,
-    bind_id: &str,
-) -> Result<(), String> {
-    let account = modules::workbuddy_account::load_account(bind_id)
-        .ok_or_else(|| format!("绑定账号不存在: {}", bind_id))?;
-    modules::logger::log_info(&format!(
-        "[WorkBuddy Instance] 实例启动检测到绑定账号，准备注入: bind_account_id={}, email={}, user_data_dir={}",
-        bind_id, account.email, user_data_dir
-    ));
-
-    modules::workbuddy_session_transfer::prepare_account_switch(
-        Path::new(user_data_dir),
-        &account,
-    )?;
-
-    modules::logger::log_info(&format!(
-        "[WorkBuddy Instance] 账号注入完成: email={}, user_data_dir={}",
-        account.email, user_data_dir
-    ));
-
-    modules::workbuddy_account::touch_last_used(bind_id)?;
-    Ok(())
+        modules::workbuddy_session_authority::check_prepared_snapshot(&prepared)?;
+        modules::workbuddy_session_transfer::prepare_account_switch(
+            Path::new(&user_data_dir), &prepared.account,
+        )?;
+        modules::workbuddy_account::touch_last_used(&prepared.account.id)?;
+        Ok(Some(prepared))
+    }).await.map_err(|error| format!("WorkBuddy 账号切换后台任务失败: {}", error))?
 }
 
 fn is_profile_initialized(user_data_dir: &str) -> bool {
@@ -210,54 +184,57 @@ pub async fn workbuddy_delete_instance(instance_id: String) -> Result<(), String
     modules::workbuddy_instance::delete_instance(&instance_id)
 }
 
-/// 启动实例前确认绑定账号的会话可用：绑定账号会被写进官方客户端的登录文件，
-/// 会话已失效时应直接拒绝，而不是先把客户端停掉再让它被登出。
-///
-/// `prevalidated` 表示调用方（切换账号）已在线确认过，这里只做本地校验。
+/// Validate before touching the running client; retain the owned preparation.
 async fn ensure_bound_account_usable(
     bind_account_id: Option<&str>,
-    prevalidated: bool,
-) -> Result<(), String> {
+    prepared: Option<PreparedClientSwitch>,
+) -> Result<Option<PreparedClientSwitch>, String> {
+    if prepared.is_some() { return Ok(prepared); }
     let Some(bind_id) = bind_account_id.map(str::trim).filter(|value| !value.is_empty()) else {
-        return Ok(());
+        return Ok(None);
     };
-    if prevalidated {
-        modules::workbuddy_account::check_account_switchable_offline(bind_id)
-    } else {
-        modules::workbuddy_account::ensure_account_switchable(bind_id)
-            .await
-            .map(|_| ())
-    }
+    modules::workbuddy_session_authority::prepare_client_switch(bind_id).await.map(Some)
 }
 
 #[tauri::command]
 pub async fn workbuddy_start_instance(instance_id: String) -> Result<InstanceProfileView, String> {
-    start_instance(instance_id, false).await
+    start_instance(instance_id, None).await
 }
 
-/// `prevalidated` 表示调用方已在线确认过绑定账号的会话可用，这里只做本地校验。
+/// The worker retains the prepared account/gates even if the command is cancelled.
 pub(crate) async fn start_instance(
     instance_id: String,
-    prevalidated: bool,
+    prepared: Option<PreparedClientSwitch>,
+) -> Result<InstanceProfileView, String> {
+    tokio::spawn(start_instance_inner(instance_id, prepared)).await
+        .map_err(|error| format!("WorkBuddy 实例启动任务失败: {}", error))?
+}
+
+async fn start_instance_inner(
+    instance_id: String,
+    prepared: Option<PreparedClientSwitch>,
 ) -> Result<InstanceProfileView, String> {
     modules::process::ensure_workbuddy_launch_path_configured()?;
 
     if instance_id == DEFAULT_INSTANCE_ID {
         let default_dir = modules::workbuddy_instance::get_default_workbuddy_user_data_dir()?;
         let default_dir_str = default_dir.to_string_lossy().to_string();
-        let default_settings = modules::workbuddy_instance::load_default_settings()?;
-
-        ensure_bound_account_usable(default_settings.bind_account_id.as_deref(), prevalidated)
-            .await?;
+        let mut default_settings = modules::workbuddy_instance::load_default_settings()?;
+        if let Some(prepared) = prepared.as_ref() {
+            default_settings.bind_account_id = Some(prepared.account.id.clone());
+        }
+        let prepared = ensure_bound_account_usable(default_settings.bind_account_id.as_deref(), prepared).await?;
+        let _unbound_gate = if prepared.is_none() {
+            Some(modules::workbuddy_session_authority::acquire_client_switch_gate().await?)
+        } else { None };
 
         close_workbuddy_instance(&default_dir_str).await?;
         let _ = modules::workbuddy_instance::update_default_pid(None)?;
 
-        inject_bound_account_for_instance_start(
-            &default_dir_str,
-            default_settings.bind_account_id.as_deref(),
-        )
-        .await?;
+        let prepared = inject_bound_account_for_instance_start(&default_dir_str, prepared).await?;
+        if let Some(prepared) = prepared.as_ref() {
+            modules::provider_current_state::set_current_account_id("workbuddy", Some(&prepared.account.id))?;
+        }
 
         let extra_args = modules::process::parse_extra_args(&default_settings.extra_args);
         let pid =
@@ -289,16 +266,15 @@ pub(crate) async fn start_instance(
         .find(|item| item.id == instance_id)
         .ok_or("实例不存在")?;
 
-    ensure_bound_account_usable(instance.bind_account_id.as_deref(), prevalidated).await?;
+    let prepared = ensure_bound_account_usable(instance.bind_account_id.as_deref(), prepared).await?;
+    let _unbound_gate = if prepared.is_none() {
+        Some(modules::workbuddy_session_authority::acquire_client_switch_gate().await?)
+    } else { None };
 
     close_workbuddy_instance(&instance.user_data_dir).await?;
     let _ = modules::workbuddy_instance::update_instance_pid(&instance.id, None)?;
 
-    inject_bound_account_for_instance_start(
-        &instance.user_data_dir,
-        instance.bind_account_id.as_deref(),
-    )
-    .await?;
+    let _prepared = inject_bound_account_for_instance_start(&instance.user_data_dir, prepared).await?;
 
     let extra_args = modules::process::parse_extra_args(&instance.extra_args);
     let pid = modules::process::start_workbuddy_with_args_with_new_window(
@@ -401,4 +377,22 @@ pub async fn workbuddy_close_all_instances() -> Result<(), String> {
     modules::process::close_workbuddy_instances(&target_dirs, 20)?;
     let _ = modules::workbuddy_instance::clear_all_pids();
     Ok(())
+}
+
+#[cfg(test)]
+mod session_coordination_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn provided_preparation_keeps_validated_target_without_relocking_or_loading_configuration() {
+        let account = serde_json::from_value(serde_json::json!({
+            "id":"validated-target","email":"synthetic@example.invalid",
+            "uid":"synthetic-user","access_token":"synthetic-token","created_at":0,"last_used":0
+        })).unwrap();
+        let prepared = modules::workbuddy_session_authority::test_prepared(account).await;
+        let prepared = tokio::time::timeout(std::time::Duration::ZERO,
+            ensure_bound_account_usable(Some("stale-default-binding"), Some(prepared)))
+            .await.unwrap().unwrap().unwrap();
+        assert_eq!(prepared.account.id, "validated-target");
+    }
 }
