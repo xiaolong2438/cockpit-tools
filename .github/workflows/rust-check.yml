@@ -132,6 +132,7 @@ jobs:
           cargo test --locked --package cockpit-tools --lib modules::workbuddy_oauth::
           cargo test --locked --package cockpit-tools --lib modules::workbuddy_session_authority::
           cargo test --locked --package cockpit-tools --lib modules::workbuddy_api::
+          cargo test --locked --package cockpit-tools --lib commands::workbuddy_instance::session_coordination_tests::
 
       # ZCode 4.x 凭据加解密与账号切换。keyring 路径哈希的回归用例只在 Windows 有意义，
       # 所以这一步两个平台都要跑，而不是只在 Linux。
