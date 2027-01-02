@@ -103,6 +103,7 @@ jobs:
         shell: pwsh
         run: |
           cargo test --locked --package cockpit-tools --lib --no-run
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $executables = @(
             Get-ChildItem target/debug/build/cockpit-tools/*/out/antigravity_cockpit_tools_lib-*.exe -ErrorAction SilentlyContinue
             Get-ChildItem target/debug/deps/antigravity_cockpit_tools_lib-*.exe -ErrorAction SilentlyContinue
@@ -127,6 +128,7 @@ jobs:
       # 与实现长期不一致的用例（请求体字段），不在本工作流的范围内。
       - name: "🧪 Test WorkBuddy account handling"
         if: ${{ !cancelled() }}
+        shell: bash
         run: |
           cargo test --locked --package cockpit-tools --lib modules::workbuddy_account::
           cargo test --locked --package cockpit-tools --lib modules::workbuddy_oauth::
@@ -139,6 +141,7 @@ jobs:
       # zcode_instance 覆盖切换前定位/关闭 ZCode 窗口的进程识别。
       - name: "🧪 Test ZCode account handling"
         if: ${{ !cancelled() }}
+        shell: bash
         run: |
           cargo test --locked --package cockpit-tools --lib modules::zcode_account::
           cargo test --locked --package cockpit-tools --lib modules::zcode_instance::
