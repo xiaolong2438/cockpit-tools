@@ -663,6 +663,13 @@ fn revoked_switch_message(account: &WorkbuddyAccount) -> String {
     )
 }
 
+fn refresh_result(account: WorkbuddyAccount) -> Result<WorkbuddyAccount, String> {
+    if account.status_reason.as_deref() == Some(STATUS_REASON_REFRESH_TOKEN_REVOKED) {
+        return Err(revoked_session_message());
+    }
+    Ok(account)
+}
+
 /// `force_rotate` 用于切换前已确认 token 被拒绝的场景：不受失效退避窗口限制，立即重试。
 async fn refresh_account_token_once(
     account_id: &str,
@@ -686,7 +693,7 @@ async fn refresh_account_token_once(
             "[WorkBuddy Refresh] 会话已被服务端拒绝，未到重试时间，本轮跳过: id={}",
             account.id
         ));
-        return Ok(account);
+        return refresh_result(account);
     }
 
     let previous_access_token = account.access_token.clone();
@@ -721,8 +728,8 @@ async fn refresh_account_token_once(
     }
     account.last_used = refreshed_at;
 
-    let updated = account.clone();
-    upsert_account_record(account)?;
+    // 先保存失效状态，再向调用方报错；不能把跳过或失败的刷新记为成功。
+    let updated = refresh_result(upsert_account_record(account)?)?;
 
     // 本地轮换了 token 且官方客户端登录的正是该账号时写回，避免客户端继续持有
     // 已被轮换掉的旧值而被登出。
@@ -2682,6 +2689,56 @@ mod client_auth_session_tests {
         assert_eq!(account.status_reason, None);
         assert_eq!(account.quota_query_last_error, None);
         assert_eq!(account.quota_query_last_error_at, None);
+    }
+
+    #[test]
+    fn revoked_refresh_cooldown_is_not_a_successful_refresh() {
+        let mut account = test_account(None);
+        mark_refresh_token_revoked(&mut account);
+        assert!(revoked_retry_pending(&account));
+        let error = refresh_result(account).unwrap_err();
+        assert!(error.contains("重新登录"));
+        assert!(error.contains("本机导入"));
+    }
+
+    #[test]
+    fn revoked_refresh_result_is_rejected_after_cooldown_too() {
+        let mut account = test_account(None);
+        mark_refresh_token_revoked(&mut account);
+        account.quota_query_last_error_at = Some(
+            chrono::Utc::now().timestamp_millis() - REVOKED_RETRY_INTERVAL_MS - 1_000,
+        );
+        assert!(!revoked_retry_pending(&account));
+        assert!(refresh_result(account).is_err());
+    }
+
+    #[test]
+    fn healthy_refresh_result_preserves_account_data() {
+        let mut account = test_account(None);
+        account.tags = Some(vec!["work".to_string()]);
+        account.quota_raw = Some(json!({ "remaining": 123 }));
+        account.quota_query_last_error = Some("network unavailable".to_string());
+        let refreshed = refresh_result(account).unwrap();
+        assert_eq!(refreshed.access_token, "access-redacted");
+        assert_eq!(refreshed.tags, Some(vec!["work".to_string()]));
+        assert_eq!(refreshed.quota_raw, Some(json!({ "remaining": 123 })));
+        assert_eq!(refreshed.quota_query_last_error.as_deref(), Some("network unavailable"));
+    }
+
+    #[test]
+    fn fresh_client_login_can_restore_successful_refresh_result() {
+        let now = chrono::Utc::now().timestamp();
+        let mut account = test_account(None);
+        mark_refresh_token_revoked(&mut account);
+        let token = fixture_jwt("uid-current", now - 1, now + 86_400);
+        assert!(adopt_client_session(
+            &mut account,
+            &client_session("uid-current", &token, "www.workbuddy.cn")
+        ));
+        let restored = refresh_result(account).unwrap();
+        assert_eq!(restored.access_token, token);
+        assert_eq!(restored.refresh_token.as_deref(), Some("client-refresh"));
+        assert_eq!(restored.status_reason, None);
     }
 
     #[test]
