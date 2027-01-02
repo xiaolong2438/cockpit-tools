@@ -1433,8 +1433,9 @@ fn adopt_client_session(account: &mut WorkbuddyAccount, session: &Value) -> bool
         account.enterprise_name = Some(enterprise_name);
     }
     // A changed access token alone cannot restore a revoked refresh credential.
-    // An accepted new pair from the same client's login can restore the account.
-    if !was_refresh_revoked || has_new_refresh_token {
+    // Legacy snapshots without local rotation history may adopt a new login pair.
+    // Known rotations still require a successful exchange or explicit re-login/import.
+    if !was_refresh_revoked || (account.credential_generation == 0 && has_new_refresh_token) {
         account.status = Some("normal".to_string());
         account.status_reason = None;
         account.quota_query_last_error = None;
